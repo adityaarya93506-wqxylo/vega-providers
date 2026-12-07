@@ -159,6 +159,11 @@ export async function createVega({ worker, base = DEFAULT_BASE, axios, cheerio, 
     async getPosts(provider, { filter = "", page = 1, signal } = {}) {
       return (await need(provider, "posts")).getPosts({ filter, page, providerValue: provider, signal, providerContext });
     },
+    async search(provider, query, { page = 1, signal } = {}) {
+      const m = await need(provider, "posts");
+      if (typeof m.getSearchPosts !== "function") throw new Error('"' + provider + '" mein search nahi hai');
+      return m.getSearchPosts({ searchQuery: query, page, providerValue: provider, signal, providerContext });
+    },
     async getMeta(provider, link) {
       return (await need(provider, "meta")).getMeta({ link, provider, providerContext });
     },
