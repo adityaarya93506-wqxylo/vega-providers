@@ -36,7 +36,7 @@
 <div id="allres"></div>
 <div id="status"></div>
 <video id="v" controls playsinline></video>
-<div id="ctl" style="display:none"><select id="qsel"></select> <select id="asel"></select> <select id="ssel"></select> <button id="cp">Link copy</button></div>
+<div id="ctl" style="display:none"><select id="qsel"></select> <select id="asel"></select> <select id="ssel"></select> <button id="cp">Link copy</button> <span id="extb"><button id="ext">Player mein kholo</button> <button id="vlc">VLC</button> <button id="mx">MX</button></span></div>
 <label id="sbwrap" style="display:none"><input type="checkbox" id="sb" checked> Popup/ads block (sandbox)</label>
 <iframe id="emb" allowfullscreen allow="autoplay; fullscreen; picture-in-picture" style="display:none;width:100%;aspect-ratio:16/9;border:0;margin-top:8px;background:#000"></iframe>
 <div id="detail"></div>
@@ -202,18 +202,21 @@ async function addExternalSubs(s) {
   }
   buildSubUi();
 }
+const intentUrl = (u, pkg) => "intent://" + u.replace(/^https?:\/\//, "") + "#Intent;scheme=" + (u.startsWith("https") ? "https" : "http") + ";type=video/*;" + (pkg ? "package=" + pkg + ";" : "") + "end";
+const openExt = (pkg) => { if (lastS && lastS.playUrl) location.href = intentUrl(lastS.playUrl, pkg); };
+$("ext").onclick = () => openExt(""); $("vlc").onclick = () => openExt("org.videolan.vlc"); $("mx").onclick = () => openExt("com.mxtech.videoplayer.ad");
 function play(s) {
   resetPlayer(); lastS = s; $("cp").style.display = "";
   const v = $("v");
   if (s.type === "torrent" || /^magnet:/i.test(s.link)) return status("Ye torrent link hai, browser mein seedha nahi chalega", true);
   if (s.type === "embed" || s.type === "iframe") {
-    $("sbwrap").style.display = ""; ctl.style.display = ""; qsel.style.display = asel.style.display = ssel.style.display = "none"; emb.style.display = "block";
+    $("sbwrap").style.display = ""; $("extb").style.display = "none"; ctl.style.display = ""; qsel.style.display = asel.style.display = ssel.style.display = "none"; emb.style.display = "block";
     if ($("sb").checked) emb.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-presentation"); else emb.removeAttribute("sandbox");
     emb.src = s.link; status("Embed: " + s.server + " (na chale to sandbox ka tick hatao)"); emb.scrollIntoView({ behavior: "smooth" }); return;
   }
-  status("Playing: " + s.server + " (" + s.type + ")");
+  status("Playing: " + s.server + " (" + s.type + ")"); ctl.style.display = ""; $("extb").style.display = "";
   const isHls = s.type === "m3u8" || s.type === "hls" || /m3u8/i.test(s.link);
-  v.onerror = () => status("Video load nahi hua (MKV ya block ho sakta hai). 'Link copy' karke VLC/MX Player mein kholo", true);
+  v.onerror = () => status("Video load nahi hua (MKV ya block ho sakta hai). 'Player mein kholo' dabao (VLC/MX/ExoPlayer wala app)", true);
   if (isHls && window.Hls && Hls.isSupported()) {
     hls = new Hls({ enableWebVTT: true }); hls.loadSource(s.playUrl); hls.attachMedia(v);
     [Hls.Events.MANIFEST_PARSED, Hls.Events.AUDIO_TRACKS_UPDATED, Hls.Events.SUBTITLE_TRACKS_UPDATED].forEach((e) => hls.on(e, buildHlsUi));
