@@ -30,6 +30,8 @@
 <select id="prov" disabled></select>
 <select id="cat" disabled></select>
 <div><input type="text" id="q" placeholder="Search is provider mein..." style="width:70%"> <button id="sbtn">Search</button></div>
+<div><button id="sall">Search ALL + streams</button> <label><input type="checkbox" id="onlygood" checked> Sirf &#9989; providers</label> Ep: <input type="number" id="epn" value="1" min="1" style="width:4em"></div>
+<div id="allres"></div>
 <div id="status"></div>
 <video id="v" controls playsinline></video>
 <div id="ctl" style="display:none"><select id="qsel"></select> <select id="asel"></select> <select id="ssel"></select> <button id="cp">Link copy</button></div>
@@ -74,6 +76,44 @@ async function doSearch() {
   renderPosts(await run("Search", () => vega.search($("prov").value, q)));
 }
 $("sbtn").onclick = doSearch;
+const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const score = (q, t) => { const a = norm(q).split(" ").filter(Boolean), w = new Set(norm(t).split(" ")); return a.length ? a.filter((x) => w.has(x)).length / a.length : 0; };
+const tmo = (p, ms) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error("timeout")), ms))]);
+const note = (list, p, t) => list.append(el("div", { textContent: p + ": " + t, style: "color:#888;font-size:12px;margin:2px 0" }));
+function addStreams(list, p, title, streams) {
+  if (!streams || !streams.length) return note(list, p, "stream nahi mili");
+  list.append(el("h4", { textContent: p + " - " + title + " (" + streams.length + ")" }));
+  streams.forEach((s) => list.append(btn(`${s.server || "server"} · ${s.type}${s.quality ? " · " + s.quality : ""}`, () => play(s))));
+}
+async function one(p, q, ep, list) {
+  const res = await vega.search(p, q);
+  if (!res || !res.length) return note(list, p, "kuch nahi mila");
+  const best = res.map((r) => ({ r, s: score(q, r.title) })).sort((x, y) => y.s - x.s)[0];
+  if (best.s < 0.5) return note(list, p, "match nahi (" + String(res[0].title).slice(0, 30) + ")");
+  const meta = await vega.getMeta(p, best.r.link), lists = meta.linkList || [];
+  const directs = lists.flatMap((l) => l.directLinks || []).slice(0, 2);
+  const epl = lists.find((l) => l.episodesLink);
+  let targets = directs.map((d) => ({ link: d.link, type: d.type || meta.type || "movie" }));
+  if (!targets.length && epl) {
+    const eps = await vega.getEpisodes(p, epl.episodesLink), e = eps[Math.min(ep, eps.length) - 1];
+    if (e) targets = [{ link: e.link, type: "series" }];
+  }
+  if (!targets.length) return note(list, p, "link nahi mila");
+  const all = [];
+  for (const t of targets) { try { all.push(...(await vega.getStream(p, t.link, t.type))); } catch (e) {} }
+  addStreams(list, p, best.r.title, all);
+}
+async function searchAll() {
+  const q = $("q").value.trim(); if (!q || !vega) return status("Pehle Connect karo, phir search likho", true);
+  const provs = [...$("prov").options].map((o) => o.value).filter((v) => !$("onlygood").checked || GOOD.has(v));
+  const ep = Math.max(1, +$("epn").value || 1);
+  resetPlayer(); $("grid").replaceChildren(); $("detail").replaceChildren();
+  const list = el("div"); $("allres").replaceChildren(el("h4", { textContent: `"${q}" - ${provs.length} providers mein` }), list);
+  let done = 0; const queue = [...provs];
+  const worker = async () => { while (queue.length) { const p = queue.shift(); try { await tmo(one(p, q, ep, list), 60000); } catch (e) { note(list, p, "fail: " + String(e.message).slice(0, 60)); } done++; status(`Search ALL: ${done}/${provs.length} done`); } };
+  await Promise.all(Array.from({ length: 4 }, worker)); status(`Search ALL poora (${provs.length} providers)`);
+}
+$("sall").onclick = searchAll;
 $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
 $("prov").onchange = loadCats;
 $("cat").onchange = loadPosts;
