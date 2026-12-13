@@ -4,6 +4,8 @@ import { extractCinejoyStreams } from "../extractors/cinejoy";
 import { extractMovyStreams } from "../extractors/movy";
 import { extractVidstuckStreams } from "../extractors/vidstuck";
 import { extractSt111477Streams } from "../extractors/st111477";
+import { extractVidriftStreams } from "../extractors/vidrift";
+import { extractVidlyStreams } from "../extractors/vidly";
 
 export const getStream = async ({
   link: id,
@@ -163,12 +165,33 @@ export const getStream = async ({
       return [] as Stream[];
     });
 
-    const [streamSkip, cjStreams, movyStreams, vsStreams, st111477Streams] = await Promise.all([
+    // 5. Vidrift + Vidly embed players -> direct HLS (phone ke IP se chalte hain)
+    const vidriftPromise = extractVidriftStreams({
+      tmdbId,
+      season: Number(season),
+      episode: Number(episode),
+      type: effectiveType,
+      providerContext,
+      signal,
+    }).catch(() => [] as Stream[]);
+
+    const vidlyPromise = extractVidlyStreams({
+      tmdbId,
+      season: Number(season),
+      episode: Number(episode),
+      type: effectiveType,
+      providerContext,
+      signal,
+    }).catch(() => [] as Stream[]);
+
+    const [streamSkip, cjStreams, movyStreams, vsStreams, st111477Streams, vrStreams, vlStreams] = await Promise.all([
       skipPromise,
       cinejoyPromise,
       movyPromise,
       vidstuckPromise,
       st111477Promise,
+      vidriftPromise,
+      vidlyPromise,
     ]);
     streams.push(...st111477Streams.map(stream => ({ ...stream, skip: streamSkip })));
 
@@ -176,6 +199,12 @@ export const getStream = async ({
       streams.push({ ...s, skip: streamSkip });
     });
     (vsStreams || []).forEach((s) => {
+      streams.push({ ...s, skip: streamSkip });
+    });
+    (vrStreams || []).forEach((s) => {
+      streams.push({ ...s, skip: streamSkip });
+    });
+    (vlStreams || []).forEach((s) => {
       streams.push({ ...s, skip: streamSkip });
     });
     (movyStreams || []).forEach((s) => {
