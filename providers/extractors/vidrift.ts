@@ -2,6 +2,7 @@
 // Vidrift embed player (embed.vidrift.net) -> direct HLS, iframe ke bina.
 // Embed page ke andar `embedMeta` me bigbangUrl / bigbangFallback aur subtitles milte hain.
 import { ProviderContext, Stream, TextTracks } from "../types";
+import { enrichHlsStreams } from "./hlsInfo";
 
 const BASE = "https://embed.vidrift.net";
 const UA =
@@ -95,7 +96,7 @@ export async function extractVidriftStreams({
 
     const headers = { "User-Agent": UA, Referer: `${BASE}/`, Origin: BASE };
     const seen = new Set<string>();
-    return [main, backup]
+    const list: Stream[] = [main, backup]
       .filter((u: any) => u && !seen.has(u) && seen.add(u))
       .map((url: string, i: number) => ({
         server: i === 0 ? "Vidrift" : "Vidrift (Backup)",
@@ -105,6 +106,7 @@ export async function extractVidriftStreams({
         headers,
         subtitles,
       }));
+    return await enrichHlsStreams(list, providerContext.axios);
   } catch (e) {
     console.log("[vidrift] failed:", (e as any)?.message || e);
     return [];

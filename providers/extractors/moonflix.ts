@@ -1,6 +1,7 @@
 // extractors/moonflix.ts
 // Moonflix player ka stream API -> direct HLS/MP4 (multi-audio, multi-quality), iframe ke bina.
 import { ProviderContext, Stream } from "../types";
+import { enrichHlsStreams } from "./hlsInfo";
 
 const MAIN_API = "https://moon2377-001-site1.itempurl.com/api/stream";
 const BACKUP_API = "https://vidzy-0aej.onrender.com/api/stream";
@@ -75,7 +76,7 @@ export async function extractMoonflixStreams({
   } catch (e) {
     console.log("[moonflix] main failed:", (e as any)?.message || e);
   }
-  if (out.length) return out;
+  if (out.length) return enrichHlsStreams(out, providerContext.axios);
   try {
     const bp = new URLSearchParams({
       type: isMovie ? "movie" : "tv",
@@ -97,5 +98,5 @@ export async function extractMoonflixStreams({
   } catch (e) {
     console.log("[moonflix] backup failed:", (e as any)?.message || e);
   }
-  return out;
+  return enrichHlsStreams(out, providerContext.axios);
 }
