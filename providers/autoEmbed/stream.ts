@@ -7,6 +7,7 @@ import { extractSt111477Streams } from "../extractors/st111477";
 import { extractVidriftStreams } from "../extractors/vidrift";
 import { extractVidlyStreams } from "../extractors/vidly";
 import { extractMoonflixStreams } from "../extractors/moonflix";
+import { extractNitnoStreams } from "../extractors/nitno";
 
 export const getStream = async ({
   link: id,
@@ -185,6 +186,15 @@ export const getStream = async ({
       signal,
     }).catch(() => [] as Stream[]);
 
+    const nitnoPromise = extractNitnoStreams({
+      tmdbId,
+      season: Number(season),
+      episode: Number(episode),
+      type: effectiveType,
+      providerContext,
+      signal,
+    }).catch(() => [] as Stream[]);
+
     const vidlyPromise = extractVidlyStreams({
       tmdbId,
       season: Number(season),
@@ -194,7 +204,7 @@ export const getStream = async ({
       signal,
     }).catch(() => [] as Stream[]);
 
-    const [streamSkip, cjStreams, movyStreams, vsStreams, st111477Streams, vrStreams, vlStreams, mfStreams] = await Promise.all([
+    const [streamSkip, cjStreams, movyStreams, vsStreams, st111477Streams, vrStreams, vlStreams, mfStreams, ntStreams] = await Promise.all([
       skipPromise,
       cinejoyPromise,
       movyPromise,
@@ -203,6 +213,7 @@ export const getStream = async ({
       vidriftPromise,
       vidlyPromise,
       moonflixPromise,
+      nitnoPromise,
     ]);
     streams.push(...st111477Streams.map(stream => ({ ...stream, skip: streamSkip })));
 
@@ -219,6 +230,9 @@ export const getStream = async ({
       streams.push({ ...s, skip: streamSkip });
     });
     (mfStreams || []).forEach((s) => {
+      streams.push({ ...s, skip: streamSkip });
+    });
+    (ntStreams || []).forEach((s) => {
       streams.push({ ...s, skip: streamSkip });
     });
     (movyStreams || []).forEach((s) => {

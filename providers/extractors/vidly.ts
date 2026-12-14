@@ -1,6 +1,7 @@
 // extractors/vidly.ts
 // Vidly embed player (vidly.pro) -> direct HLS. Next.js page ke andar m3u8 URL milta hai.
 import { ProviderContext, Stream } from "../types";
+import { enrichHlsStreams } from "./hlsInfo";
 
 const BASE = "https://vidly.pro";
 const UA =
@@ -45,13 +46,14 @@ export async function extractVidlyStreams({
     );
     if (!urls.length) return [];
     const headers = { "User-Agent": UA, Referer: `${BASE}/`, Origin: BASE };
-    return urls.map((url, i) => ({
+    const list: Stream[] = urls.map((url, i) => ({
       server: urls.length > 1 ? `Vidly ${i + 1}` : "Vidly",
       link: url,
       type: "m3u8",
       quality: "1080",
       headers,
     }));
+    return await enrichHlsStreams(list, providerContext.axios);
   } catch (e) {
     console.log("[vidly] failed:", (e as any)?.message || e);
     return [];
