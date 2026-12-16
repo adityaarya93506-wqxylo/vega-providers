@@ -49,6 +49,60 @@ function extractJson(html: string, key: string): any {
   return null;
 }
 
+
+// Vidrift ke andar ke servers: orion (Hindi/Tamil/Telugu... dubs), vela, titan, atlas, lyra.
+// Player page ka apna hi /api/source/ call hai (page ka playbackToken + parent ke saath). Best-effort:
+// agar API block kare ya kuch na de to chup-chaap chhod dete hain.
+const INNER = ["orion", "vela", "titan", "atlas", "lyra"];
+
+async function fetchInnerSources(
+  html: string,
+  pagePath: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const token = html.match(/"playbackToken":"([^"]+)"/)?.[1];
+  if (!token) return [];
+  const parent = html.match(/"parent":"([^"]*)"/)?.[1] || "";
+  const apiPath = pagePath.replace(/^\/embed\//, "");
+  const headers = {
+    "User-Agent": UA,
+    Referer: `${BASE}${pagePath}`,
+    Accept: "application/json",
+  };
+  const results = await Promise.all(
+    INNER.map(async (prov): Promise<Stream[]> => {
+      try {
+        const r = await providerContext.axios.get(
+          `${BASE}/api/source/${apiPath}?token=${encodeURIComponent(token)}&provider=${prov}&parent=${encodeURIComponent(parent)}&nofallback=1`,
+          { headers, timeout: 8000, signal } as any
+        );
+        const streams: any[] = Array.isArray(r.data?.streams) ? r.data.streams : [];
+        return streams
+          .map((x: any) => {
+            let url: string = x.url || x.proxyUrl || "";
+            if (url.startsWith("/")) url = BASE + url;
+            if (!/^https?:\/\//.test(url)) return null;
+            const dub = String(x.name || "").split(" · ")[0] || "";
+            const isHls = (x.type || (/\.m3u8/i.test(url) ? "hls" : "mp4")) === "hls";
+            return {
+              server: `Vidrift ${prov[0].toUpperCase()}${prov.slice(1)}${dub ? " · " + dub : ""}`,
+              link: url,
+              type: isHls ? "m3u8" : "mp4",
+              quality: "1080",
+              headers: { "User-Agent": UA, Referer: `${BASE}/`, Origin: BASE },
+              tags: dub ? ["Dub", dub] : undefined,
+            } as Stream;
+          })
+          .filter(Boolean) as Stream[];
+      } catch {
+        return [];
+      }
+    })
+  );
+  return results.flat();
+}
+
 export async function extractVidriftStreams({
   tmdbId,
   season,
@@ -81,9 +135,11 @@ export async function extractVidriftStreams({
       transformResponse: [(d: any) => d],
     } as any);
     const html = String(res.data || "");
+    const innerPromise = fetchInnerSources(html, path, providerContext, signal);
     const main = extractJson(html, "bigbangUrl");
     const backup = extractJson(html, "bigbangFallback");
-    if (!main && !backup) return [];
+    const inner = await innerPromise;
+    if (!main && !backup) return inner;
 
     const subtitles: TextTracks = (extractJson(html, "bigbangSubtitles") || [])
       .filter((s: any) => s && /^https?:\/\//.test(s.url || ""))
@@ -106,7 +162,7 @@ export async function extractVidriftStreams({
         headers,
         subtitles,
       }));
-    return await enrichHlsStreams(list, providerContext.axios);
+    return [...(await enrichHlsStreams(list, providerContext.axios)), ...inner];
   } catch (e) {
     console.log("[vidrift] failed:", (e as any)?.message || e);
     return [];
