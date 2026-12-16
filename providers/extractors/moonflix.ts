@@ -10,6 +10,48 @@ const BACKUP_REFERER = "https://player.vidzee.wtf/";
 const UA =
   "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36";
 
+
+// Alag CDN hosts alag Referer maangte hain (kuch sirf bina Referer ke chalte hain).
+// Har host ke liye dono tarike try karke jo 200/206 de wahi headers rakhte hain (10 min cache).
+const hostHeaderCache = new Map<
+  string,
+  { headers: Record<string, string>; ts: number }
+>();
+
+async function pickWorkingHeaders(s: Stream, axios: any): Promise<void> {
+  let host: string;
+  try {
+    host = new URL(s.link).host;
+  } catch {
+    return;
+  }
+  const hit = hostHeaderCache.get(host);
+  if (hit && Date.now() - hit.ts < 10 * 60 * 1000) {
+    s.headers = hit.headers;
+    return;
+  }
+  const withRef = (s.headers || {}) as Record<string, string>;
+  const noRef: Record<string, string> = { "User-Agent": UA };
+  for (const h of [withRef, noRef]) {
+    try {
+      const r = await axios.get(s.link, {
+        headers: { ...h, Range: "bytes=0-0" },
+        timeout: 6000,
+        responseType: "text",
+        transformResponse: [(d: any) => d],
+        validateStatus: () => true,
+      });
+      if (r.status === 200 || r.status === 206) {
+        hostHeaderCache.set(host, { headers: h, ts: Date.now() });
+        s.headers = h;
+        return;
+      }
+    } catch {
+      /* agla tarika */
+    }
+  }
+}
+
 const mk = (
   url: string,
   referer: string,
@@ -76,7 +118,10 @@ export async function extractMoonflixStreams({
   } catch (e) {
     console.log("[moonflix] main failed:", (e as any)?.message || e);
   }
-  if (out.length) return enrichHlsStreams(out, providerContext.axios);
+  if (out.length) {
+    await Promise.all(out.map((x) => pickWorkingHeaders(x, providerContext.axios)));
+    return enrichHlsStreams(out, providerContext.axios);
+  }
   try {
     const bp = new URLSearchParams({
       type: isMovie ? "movie" : "tv",
@@ -98,5 +143,6 @@ export async function extractMoonflixStreams({
   } catch (e) {
     console.log("[moonflix] backup failed:", (e as any)?.message || e);
   }
+  await Promise.all(out.map((x) => pickWorkingHeaders(x, providerContext.axios)));
   return enrichHlsStreams(out, providerContext.axios);
 }
