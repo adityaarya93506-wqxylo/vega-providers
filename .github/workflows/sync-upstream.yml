@@ -30,7 +30,7 @@ jobs:
             fi
           fi
           conflicts=$(git diff --name-only --diff-filter=U)
-          npm ci --ignore-scripts
+          npm install --ignore-scripts --no-audit --no-fund
           npm run build
           for f in $conflicts; do git add -A -- "$f"; done
           git checkout -- .
