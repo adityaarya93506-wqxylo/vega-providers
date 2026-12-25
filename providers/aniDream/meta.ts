@@ -7,9 +7,11 @@ import {
   extractMediaBackdrop,
   extractMediaPoster,
   extractMediaTitle,
+  fetchAllEpisodes,
   mapEpisodesToLinks,
   parseAnimeId,
   resolveBaseUrl,
+  resolveConfidentAnimeSeason,
   SERVER_FNS,
 } from "./client";
 
@@ -32,11 +34,12 @@ export const getMeta = async function ({
         { id: animeId, type: "ANIME", watchOrder: false },
         { providerContext, baseUrl, referer },
       ),
-      callServerFn<any[]>(
-        SERVER_FNS.EPISODES,
-        { id: animeId },
-        { providerContext, baseUrl, referer },
-      ).catch(() => []),
+      fetchAllEpisodes(animeId, { providerContext, baseUrl, referer }).catch(
+        (err) => {
+          console.warn("[AniDream] episodes fetch failed:", err?.message || err);
+          return [];
+        },
+      ),
       callServerFn<{ logo?: string | null } | null>(
         SERVER_FNS.LOGO,
         { id: animeId, type: "ANIME", lang: "en" },
@@ -70,13 +73,27 @@ export const getMeta = async function ({
     ]
       .filter((v): v is string => typeof v === "string" && v.trim().length > 0);
 
+    const seasonNumber = !isMovie
+      ? resolveConfidentAnimeSeason(info.title)
+      : undefined;
+
     const directLinks = mapEpisodesToLinks(episodes || [], {
       baseUrl,
       animeId,
       isMovie,
+      seasonNumber,
     });
 
-    const linkList: Link[] = directLinks.length > 0 ? [{ title, directLinks }] : [];
+    const linkList: Link[] =
+      directLinks.length > 0
+        ? [
+            {
+              ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+              title,
+              directLinks,
+            },
+          ]
+        : [];
 
     return {
       title,
@@ -84,6 +101,7 @@ export const getMeta = async function ({
       poster,
       logo,
       synopsis,
+      isAnime: true,
       imdbId: "",
       tmdbId: info.tmdb_id ? String(info.tmdb_id) : undefined,
       type: isMovie ? "movie" : "series",

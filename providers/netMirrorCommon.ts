@@ -7,12 +7,97 @@ import {
   Stream,
   TextTracks,
 } from "./types";
+import { toValidEpisode, toValidSeason } from "./tracking";
 
 export type NetMirrorOtt = "" | "pv" | "hs";
 
-export const getNetMirrorBaseUrl = async (
+export const DEFAULT_NETMIRROR_BASE_URL = "https://net89.cc";
+
+const NETMIRROR_DISCOVERY_DOMAINS = [
+  "https://mobiledetects.com",
+  "https://mobiledetect.app",
+  "https://mobidetect.art",
+  "https://mobidetect.cc",
+  "https://mobidetect.shop",
+  "https://mobidetects.top",
+];
+
+const BASE_URL_CACHE_KEY = "netmirror_base_url";
+const BASE_URL_CACHE_TTL_MS = 3600000;
+const CF_SESSION_TTL_MS = 43200000;
+
+export const NETMIRROR_APP_UA =
+  "Mozilla/5.0 (Linux; Android 13; Pixel 5 Build/TQ3A.230901.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/144.0.7559.132 Safari/537.36 /OS.Gatu v3.0";
+
+interface NetMirrorCfSession {
+  cookies: string;
+  userAgent: string;
+  ts: number;
+  sessionToken?: string;
+}
+
+const decodeBase64Utf8 = (value: string): string => {
+  const normalized = String(value || "")
+    .trim()
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  if (!normalized) return "";
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  if (typeof atob === "function") {
+    const binary = atob(padded);
+    if (typeof TextDecoder === "function") {
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new TextDecoder().decode(bytes);
+    }
+    return binary;
+  }
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(padded, "base64").toString("utf-8");
+  }
+  return "";
+};
+
+const extractOrigin = (rawUrl: unknown): string | undefined => {
+  if (typeof rawUrl !== "string") return undefined;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+};
+
+const parseJsonBody = <T = any>(data: unknown): T | null => {
+  if (data && typeof data === "object") {
+    return data as T;
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (!trimmed || trimmed.startsWith("<")) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" ? (parsed as T) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+};
+
+let resolvedBaseUrlCache: { baseUrl: string; ts: number } | null = null;
+let inFlightBaseUrl: Promise<string> | null = null;
+
+const getBaseUrlOverride = async (
   providerContext?: ProviderContext
-): Promise<string> => {
+): Promise<string | undefined> => {
   try {
     if (providerContext?.kvStore) {
       const override = await providerContext.kvStore.get<string>("baseUrlOverride");
@@ -21,19 +106,102 @@ export const getNetMirrorBaseUrl = async (
       }
     }
   } catch {}
-
-  // The remote URL list currently points to net77.cc, which this provider
-  // rejects. Avoid a network lookup before every catalog request. The setting
-  // above remains available when the working mirror changes.
-  return "https://net52.cc";
+  return undefined;
 };
 
-export const getNetMirrorMobileHeaders = (baseUrl: string, cookieStr?: string) => {
+const cacheResolvedBaseUrl = async (
+  providerContext: ProviderContext | undefined,
+  origin: string
+): Promise<void> => {
+  const cleanOrigin = extractOrigin(origin);
+  if (!cleanOrigin) return;
+  resolvedBaseUrlCache = { baseUrl: cleanOrigin, ts: Date.now() };
+  try {
+    if (providerContext?.kvStore) {
+      await providerContext.kvStore.set(BASE_URL_CACHE_KEY, resolvedBaseUrlCache);
+    }
+  } catch {}
+};
+
+export const getNetMirrorBaseUrl = async (
+  providerContext?: ProviderContext,
+  options?: { forceRefresh?: boolean }
+): Promise<string> => {
+  const override = await getBaseUrlOverride(providerContext);
+  if (override) {
+    return override;
+  }
+
+  const now = Date.now();
+  if (!options?.forceRefresh) {
+    if (resolvedBaseUrlCache && now - resolvedBaseUrlCache.ts < BASE_URL_CACHE_TTL_MS) {
+      return resolvedBaseUrlCache.baseUrl;
+    }
+    try {
+      if (providerContext?.kvStore) {
+        const cached = await providerContext.kvStore.get<{
+          baseUrl: string;
+          ts: number;
+        }>(BASE_URL_CACHE_KEY);
+        const cachedOrigin = extractOrigin(cached?.baseUrl);
+        if (
+          cachedOrigin &&
+          typeof cached?.ts === "number" &&
+          now - cached.ts < BASE_URL_CACHE_TTL_MS
+        ) {
+          resolvedBaseUrlCache = { baseUrl: cachedOrigin, ts: cached.ts };
+          return cachedOrigin;
+        }
+      }
+    } catch {}
+  }
+
+  if (typeof providerContext?.axios?.get === "function") {
+    if (!inFlightBaseUrl) {
+      inFlightBaseUrl = (async (): Promise<string> => {
+        for (const domain of NETMIRROR_DISCOVERY_DOMAINS) {
+          try {
+            const res = await providerContext.axios.get(`${domain}/check.php`, {
+              headers: {
+                "User-Agent": NETMIRROR_APP_UA,
+                "X-Requested-With": "com.netmirror.app",
+                Accept: "application/json, text/plain, */*",
+              },
+              validateStatus: () => true,
+              timeout: 3500,
+            });
+            const body = parseJsonBody<{ token_hash?: string }>(res?.data);
+            if (body?.token_hash) {
+              const decodedUrl = decodeBase64Utf8(body.token_hash);
+              const origin = extractOrigin(decodedUrl);
+              if (origin) {
+                await cacheResolvedBaseUrl(providerContext, origin);
+                return origin;
+              }
+            }
+          } catch {}
+        }
+        return DEFAULT_NETMIRROR_BASE_URL;
+      })().finally(() => {
+        inFlightBaseUrl = null;
+      });
+    }
+    return inFlightBaseUrl;
+  }
+
+  return DEFAULT_NETMIRROR_BASE_URL;
+};
+
+export const getNetMirrorMobileHeaders = (
+  baseUrl: string,
+  cookieStr?: string,
+  userAgent?: string
+) => {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
   const headers: Record<string, string> = {
-    "User-Agent":
-      "Mozilla/5.0 (Linux; Android 13; Pixel 5 Build/TQ3A.230901.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/144.0.7559.132 Safari/537.36 /OS.Gatu v3.0",
-    Referer: `${baseUrl}/home`,
-    Origin: baseUrl,
+    "User-Agent": userAgent || NETMIRROR_APP_UA,
+    Referer: `${normalizedBase}/home`,
+    Origin: normalizedBase,
     Accept: "application/json, text/plain, */*",
   };
   if (cookieStr) {
@@ -42,156 +210,819 @@ export const getNetMirrorMobileHeaders = (baseUrl: string, cookieStr?: string) =
   return headers;
 };
 
-export const unlockNetMirrorMobileSession = async (
+export const mergeCookieHeaders = (...parts: Array<string | undefined>): string => {
+  const cookies = new Map<string, string>();
+  for (const part of parts) {
+    if (!part || typeof part !== "string") continue;
+    for (const segment of part.split(";")) {
+      const trimmed = segment.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const name = trimmed.slice(0, eq).trim();
+      const value = trimmed.slice(eq + 1).trim();
+      if (!name) continue;
+      cookies.set(name, value);
+    }
+  }
+  return Array.from(cookies.entries())
+    .map(([name, value]) => `${name}=${value}`)
+    .join("; ");
+};
+
+const MANAGED_COOKIE_NAMES = new Set([
+  "ott",
+  "hd",
+  "addhash",
+  "ext_name",
+  "t_hash_t",
+]);
+
+export const stripNetMirrorManagedCookies = (cookieStr: string): string => {
+  if (!cookieStr || typeof cookieStr !== "string") return "";
+  const kept: string[] = [];
+  for (const segment of cookieStr.split(";")) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim().toLowerCase();
+    if (!MANAGED_COOKIE_NAMES.has(name)) {
+      kept.push(trimmed);
+    }
+  }
+  return kept.join("; ");
+};
+
+const extractCookiesFromWebViewResult = (wafResult: any): string => {
+  if (typeof wafResult?.cookies === "string" && wafResult.cookies.trim()) {
+    return wafResult.cookies.trim();
+  }
+  const map = wafResult?.cookieMap;
+  if (map && typeof map === "object") {
+    return Object.entries(map)
+      .filter(([k, v]) => Boolean(k) && v !== undefined && v !== null)
+      .map(([k, v]) => `${k}=${String(v)}`)
+      .join("; ");
+  }
+  return "";
+};
+
+const sharesRegistrableDomain = (originA: string, originB: string): boolean => {
+  try {
+    const hostA = new URL(originA).hostname.toLowerCase();
+    const hostB = new URL(originB).hostname.toLowerCase();
+    if (hostA === hostB) return true;
+    if (hostA.endsWith(`.${hostB}`) || hostB.endsWith(`.${hostA}`)) return true;
+    const partsA = hostA.split(".");
+    const partsB = hostB.split(".");
+    if (partsA.length >= 2 && partsB.length >= 2) {
+      return partsA.slice(-2).join(".") === partsB.slice(-2).join(".");
+    }
+  } catch {}
+  return false;
+};
+
+const getHeaderValue = (headers: any, targetName: string): string => {
+  if (!headers || typeof headers !== "object") return "";
+  if (typeof headers.get === "function") {
+    return String(headers.get(targetName) || "");
+  }
+  const needle = targetName.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === needle && value !== undefined && value !== null) {
+      return Array.isArray(value) ? value.join(", ") : String(value);
+    }
+  }
+  return "";
+};
+
+const getSetCookieList = (headers: any): string[] => {
+  if (!headers || typeof headers !== "object") return [];
+  const raw =
+    headers["set-cookie"] ||
+    headers["Set-Cookie"] ||
+    headers["x-set-cookie"] ||
+    headers["X-Set-Cookie"] ||
+    (typeof headers.get === "function"
+      ? headers.get("set-cookie") || headers.get("x-set-cookie")
+      : undefined);
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw.map(String) : [String(raw)];
+};
+
+export const isCloudflareChallenge = (response: any): boolean => {
+  if (!response) return false;
+  const cfMitigated = getHeaderValue(response.headers, "cf-mitigated");
+  if (cfMitigated.toLowerCase() === "challenge") {
+    return true;
+  }
+  const data = typeof response.data === "string" ? response.data : "";
+  if (
+    /<title>\s*(?:Just a moment|Attention Required)[^<]*<\/title>|<form[^>]+id=["']challenge-form["']|id=["']cf-challenge-running["']|challenges\.cloudflare\.com\/turnstile|\/cdn-cgi\/challenge-platform/i.test(
+      data
+    )
+  ) {
+    return true;
+  }
+  const server = getHeaderValue(response.headers, "server");
+  return response.status === 403 && server.toLowerCase().includes("cloudflare");
+};
+
+export const extractNetMirrorVerifyConfig = (
+  html: string,
+  baseUrl: string,
+  addhash: string,
+  rand: number = Math.random()
+): { userverUrl: string; verifyUrl: string; verifyField: string } => {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const hostDomain = normalizedBase.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  const activeHtml = String(html || "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^[ \t]*\/\/.*$/gm, "");
+
+  const vsiteMatch = activeHtml.match(/\b(?:var|let|const)\s+Vsite2?\s*=\s*["']([^"']+)["']/);
+  const vsite = vsiteMatch ? vsiteMatch[1] : "userver";
+
+  const quryMatch = activeHtml.match(/\b(?:var|let|const)\s+Qury\s*=\s*["']([^"']+)["']/);
+  const qury = quryMatch ? quryMatch[1] : "ffr455";
+
+  const msiteDynMatch = activeHtml.match(
+    /\b(?:var|let|const)\s+Msite\s*=\s*["'](https?:\/\/)["']\s*\+\s*Vsite2?\s*\+\s*["']([^"']+)["']/
+  );
+  const msiteLitMatch = activeHtml.match(
+    /\b(?:var|let|const)\s+Msite\s*=\s*["'](https?:\/\/[^"']+)["']/
+  );
+  const msite = msiteDynMatch
+    ? `${msiteDynMatch[1]}${vsite}${msiteDynMatch[2]}`
+    : msiteLitMatch
+    ? msiteLitMatch[1]
+    : `https://${vsite}.${hostDomain}/`;
+
+  let userverUrl = "";
+  const caseAMatch = activeHtml.match(
+    /window\.open\(\s*Msite\s*\+\s*["']([^"']*?)["']\s*\+\s*Qury\s*\+\s*["']([^"']*?)["']\s*\+\s*\w+(?:\s*\+\s*["']([^"']*?)["'])?/
+  );
+  if (caseAMatch) {
+    const sep1 = caseAMatch[1] || "";
+    const sep2 = caseAMatch[2] || "";
+    const suffix = caseAMatch[3] || "";
+    userverUrl = `${msite}${sep1}${qury}${sep2}${addhash}${suffix}${
+      suffix.endsWith("=") ? String(rand) : ""
+    }`;
+  } else {
+    const caseBMatch = activeHtml.match(
+      /(?:window\.open\(\s*|window\.location(?:\.href)?\s*=\s*)["'](https?:\/\/[^"']+|\/[^"']+)["']\s*\+\s*addhash\w*(?:\s*\+\s*["']([^"']*)["'])?/
+    );
+    if (caseBMatch) {
+      const rawPrefix = caseBMatch[1];
+      const prefixUrl = rawPrefix.startsWith("/")
+        ? `${normalizedBase}${rawPrefix}`
+        : rawPrefix;
+      const suffix = caseBMatch[2] || "";
+      userverUrl = `${prefixUrl}${addhash}${suffix}${
+        suffix.endsWith("=") ? String(rand) : ""
+      }`;
+    } else {
+      userverUrl = `${msite.replace(/\/?$/, "/")}?${qury}=${addhash}&a=y&t=${rand}`;
+    }
+  }
+
+  const ajaxMatch = activeHtml.match(
+    /\$\.ajax\(\s*\{[\s\S]*?url\s*:\s*["']([^"']*verify[^"']*)["'][\s\S]*?data\s*:\s*\{\s*([a-zA-Z0-9_]+)\s*:/
+  );
+  let verifyUrl = `${normalizedBase}/mobile/verify2.php`;
+  let verifyField = "verify";
+  if (ajaxMatch) {
+    const verifyPath = ajaxMatch[1];
+    verifyUrl = verifyPath.startsWith("http")
+      ? verifyPath
+      : verifyPath.startsWith("/")
+      ? `${normalizedBase}${verifyPath}`
+      : `${normalizedBase}/${verifyPath}`;
+    verifyField = ajaxMatch[2] || "verify";
+  }
+
+  return { userverUrl, verifyUrl, verifyField };
+};
+
+const extractHeaderSessionToken = (headers: any): string | undefined => {
+  for (const cookie of getSetCookieList(headers)) {
+    const token = usableSessionToken(cookie.match(/t_hash_t=([^;]+)/)?.[1]);
+    if (token) return token;
+  }
+  return undefined;
+};
+
+const buildPollCookie = (addhash: string, initialCookie: string): string =>
+  mergeCookieHeaders(
+    "ext_name=ojplmecpdpgccookcobabopnaifgidhf",
+    initialCookie,
+    `addhash=${encodeURIComponent(addhash)}`
+  );
+
+const readJarSessionToken = async (
   providerContext: ProviderContext,
   baseUrl: string
 ): Promise<string | undefined> => {
-  const { axios, kvStore } = providerContext;
   try {
-    const appUa =
-      "Mozilla/5.0 (Linux; Android 13; Pixel 5 Build/TQ3A.230901.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/144.0.7559.132 Safari/537.36 /OS.Gatu v3.0";
+    if (!providerContext.getCookies) return undefined;
+    const siteCookies = await providerContext.getCookies(baseUrl);
+    return usableSessionToken(siteCookies?.t_hash_t);
+  } catch {
+    return undefined;
+  }
+};
 
-    const homeRes = await axios.get(`${baseUrl}/mobile/home?app=1`, {
+const persistSessionToken = async (
+  kvStore: ProviderContext["kvStore"] | undefined,
+  token: string
+): Promise<void> => {
+  if (!kvStore) return;
+  try {
+    await kvStore.set("t_hash_t", token);
+    await kvStore.set("t_hash_t_data", { token, ts: Date.now() });
+  } catch {}
+};
+
+const siteCfCache = new Map<string, NetMirrorCfSession>();
+const cfChallengePromises = new Map<string, Promise<NetMirrorCfSession | null>>();
+
+const readSiteCfSession = async (
+  providerContext: ProviderContext,
+  origin: string
+): Promise<NetMirrorCfSession | undefined> => {
+  const normalizedOrigin = extractOrigin(origin) || origin.replace(/\/+$/, "");
+  const now = Date.now();
+  const mem = siteCfCache.get(normalizedOrigin);
+  if (mem) {
+    if (now - mem.ts < CF_SESSION_TTL_MS && /cf_clearance=/i.test(mem.cookies)) {
+      return mem;
+    }
+    siteCfCache.delete(normalizedOrigin);
+  }
+
+  const cfCacheKey = `netmirror_cf:${normalizedOrigin}`;
+  try {
+    if (providerContext.kvStore) {
+      const cached = await providerContext.kvStore.get<NetMirrorCfSession>(cfCacheKey);
+      if (
+        cached &&
+        typeof cached.cookies === "string" &&
+        typeof cached.ts === "number" &&
+        now - cached.ts < CF_SESSION_TTL_MS
+      ) {
+        const cleanedCookies = stripNetMirrorManagedCookies(cached.cookies);
+        if (/cf_clearance=/i.test(cleanedCookies)) {
+          const session: NetMirrorCfSession = {
+            cookies: cleanedCookies,
+            userAgent: cached.userAgent || NETMIRROR_APP_UA,
+            ts: cached.ts,
+          };
+          siteCfCache.set(normalizedOrigin, session);
+          return session;
+        }
+      }
+    }
+  } catch {}
+
+  return undefined;
+};
+
+const clearSiteCfSession = async (
+  providerContext: ProviderContext,
+  origin: string
+): Promise<void> => {
+  const normalizedOrigin = extractOrigin(origin) || origin.replace(/\/+$/, "");
+  siteCfCache.delete(normalizedOrigin);
+  try {
+    if (providerContext.kvStore) {
+      await providerContext.kvStore.delete(`netmirror_cf:${normalizedOrigin}`);
+    }
+  } catch {}
+};
+
+const solveSiteCloudflare = (
+  providerContext: ProviderContext,
+  origin: string,
+  challengeUrl: string,
+  signal?: AbortSignal
+): Promise<NetMirrorCfSession | null> => {
+  const normalizedOrigin = extractOrigin(origin) || origin.replace(/\/+$/, "");
+  const existing = cfChallengePromises.get(normalizedOrigin);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async (): Promise<NetMirrorCfSession | null> => {
+    await clearSiteCfSession(providerContext, normalizedOrigin);
+    if (signal?.aborted || typeof providerContext.openWebView !== "function") {
+      console.log(
+        "NetMirror requires Cloudflare WebView verification or manual t_hash_t in Provider Settings."
+      );
+      return null;
+    }
+
+    try {
+      const wafResult = await providerContext.openWebView(challengeUrl, {
+        title: "Verify NetMirror",
+        description: "Complete the Cloudflare security check to continue.",
+        headers: {
+          "User-Agent": NETMIRROR_APP_UA,
+          "X-Requested-With": "com.netmirror.app",
+        },
+        waitForCookie: "cf_clearance",
+        force: true,
+        timeoutMs: 120000,
+      });
+
+      const rawCookies = extractCookiesFromWebViewResult(wafResult);
+      const rawToken =
+        wafResult?.cookieMap?.t_hash_t ??
+        rawCookies.match(/(?:^|;\s*)t_hash_t=([^;]+)/)?.[1];
+      const usableToken = usableSessionToken(rawToken);
+      if (usableToken) {
+        await persistSessionToken(providerContext.kvStore, usableToken);
+      }
+
+      const cleanedCookies = stripNetMirrorManagedCookies(rawCookies);
+      const renderedOk =
+        Boolean(wafResult?.data) && !isCloudflareChallenge({ data: wafResult.data });
+      const hasClearance = /cf_clearance=/i.test(cleanedCookies);
+      if (!hasClearance && !renderedOk) {
+        return null;
+      }
+
+      const session: NetMirrorCfSession = {
+        cookies: cleanedCookies,
+        userAgent: wafResult?.userAgent || NETMIRROR_APP_UA,
+        ts: Date.now(),
+      };
+      if (hasClearance) {
+        siteCfCache.set(normalizedOrigin, session);
+        if (providerContext.kvStore) {
+          try {
+            await providerContext.kvStore.set(`netmirror_cf:${normalizedOrigin}`, session);
+          } catch {}
+        }
+      }
+
+      return {
+        ...session,
+        ...(usableToken ? { sessionToken: usableToken } : {}),
+      };
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    if (cfChallengePromises.get(normalizedOrigin) === promise) {
+      cfChallengePromises.delete(normalizedOrigin);
+    }
+  });
+
+  cfChallengePromises.set(normalizedOrigin, promise);
+  return promise;
+};
+
+interface NetMirrorRequestOptions {
+  method?: "get" | "post";
+  baseUrl: string;
+  path: string;
+  data?: string;
+  cookieStr?: string;
+  extraHeaders?: Record<string, string>;
+  signal?: AbortSignal;
+  timeout?: number;
+  allowCloudflarePrompt?: boolean;
+  maxRedirects?: number;
+}
+
+const buildTargetUrl = (baseOrigin: string, pathOrUrl: string): string => {
+  if (/^https?:\/\//i.test(pathOrUrl)) {
+    return pathOrUrl;
+  }
+  const cleanOrigin = baseOrigin.replace(/\/+$/, "");
+  const cleanPath = pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`;
+  return `${cleanOrigin}${cleanPath}`;
+};
+
+const toRelativePath = (pathOrUrl: string): string => {
+  if (!/^https?:\/\//i.test(pathOrUrl)) {
+    return pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`;
+  }
+  try {
+    const parsed = new URL(pathOrUrl);
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return pathOrUrl;
+  }
+};
+
+const buildRequestHeaders = (
+  origin: string,
+  cfSession: NetMirrorCfSession | undefined,
+  opts: NetMirrorRequestOptions,
+  injectSessionToken?: string
+): Record<string, string> => {
+  const initialOrigin = extractOrigin(opts.baseUrl) || opts.baseUrl.replace(/\/+$/, "");
+  const baseHeaders = getNetMirrorMobileHeaders(origin, undefined, cfSession?.userAgent);
+  const extra = opts.extraHeaders ? { ...opts.extraHeaders } : {};
+  let extraCookie = "";
+  for (const key of Object.keys(extra)) {
+    const lower = key.toLowerCase();
+    if (lower === "cookie") {
+      extraCookie = mergeCookieHeaders(extraCookie, extra[key]);
+      delete extra[key];
+    } else if (
+      origin !== initialOrigin &&
+      (lower === "referer" || lower === "origin") &&
+      typeof extra[key] === "string" &&
+      extra[key].startsWith(initialOrigin)
+    ) {
+      extra[key] = origin + extra[key].slice(initialOrigin.length);
+    }
+  }
+  const tokenFallback =
+    injectSessionToken && !/(?:^|;\s*)t_hash_t=/i.test(opts.cookieStr || "")
+      ? `t_hash_t=${injectSessionToken}`
+      : undefined;
+  const mergedCookie = mergeCookieHeaders(
+    cfSession?.cookies,
+    tokenFallback,
+    extraCookie,
+    opts.cookieStr
+  );
+  const headers: Record<string, string> = {
+    ...baseHeaders,
+    ...extra,
+  };
+  if (mergedCookie) {
+    headers.Cookie = mergedCookie;
+  }
+  return headers;
+};
+
+const executeNetMirrorAxios = async (
+  providerContext: ProviderContext,
+  method: "get" | "post",
+  url: string,
+  headers: Record<string, string>,
+  opts: NetMirrorRequestOptions
+): Promise<any> => {
+  const config: any = {
+    signal: opts.signal,
+    headers,
+    validateStatus: () => true,
+    timeout: opts.timeout ?? 10000,
+  };
+  if (typeof opts.maxRedirects === "number") {
+    config.maxRedirects = opts.maxRedirects;
+  }
+  try {
+    return method === "post"
+      ? await providerContext.axios.post(url, opts.data ?? "", config)
+      : await providerContext.axios.get(url, config);
+  } catch (err: any) {
+    if (err?.response) {
+      return err.response;
+    }
+    throw err;
+  }
+};
+
+export const netMirrorRequest = async (
+  providerContext: ProviderContext,
+  opts: NetMirrorRequestOptions
+): Promise<{ response: any; baseUrl: string }> => {
+  let activeOrigin = extractOrigin(opts.baseUrl) || opts.baseUrl.replace(/\/+$/, "");
+  const method = opts.method ?? "get";
+  let cfSession = await readSiteCfSession(providerContext, activeOrigin);
+  let targetUrl = buildTargetUrl(activeOrigin, opts.path);
+
+  let response = await executeNetMirrorAxios(
+    providerContext,
+    method,
+    targetUrl,
+    buildRequestHeaders(activeOrigin, cfSession, opts),
+    opts
+  );
+
+  // If the domain rotated and redirected cross-origin (which strips cookies and converts POST -> GET),
+  // heal the cached base URL and replay the request directly against the new origin.
+  const responseUrl =
+    response?.request?.res?.responseUrl || response?.request?.responseURL;
+  const redirectedOrigin = extractOrigin(responseUrl);
+  if (redirectedOrigin && redirectedOrigin !== activeOrigin) {
+    let redirectedPath = "";
+    try {
+      redirectedPath = new URL(responseUrl).pathname;
+    } catch {}
+    const isNetMirrorPath = /^\/(?:mobile\/|home\b|play\.php|playlist\.php)/i.test(
+      redirectedPath
+    );
+    if (isNetMirrorPath && !(await getBaseUrlOverride(providerContext))) {
+      await cacheResolvedBaseUrl(providerContext, redirectedOrigin);
+      activeOrigin = redirectedOrigin;
+      cfSession = await readSiteCfSession(providerContext, activeOrigin);
+      targetUrl = buildTargetUrl(activeOrigin, toRelativePath(opts.path));
+      response = await executeNetMirrorAxios(
+        providerContext,
+        method,
+        targetUrl,
+        buildRequestHeaders(activeOrigin, cfSession, opts),
+        opts
+      );
+    }
+  }
+
+  if (isCloudflareChallenge(response)) {
+    await clearSiteCfSession(providerContext, activeOrigin);
+    if (opts.allowCloudflarePrompt !== false && !opts.signal?.aborted) {
+      const freshCf = await solveSiteCloudflare(
+        providerContext,
+        activeOrigin,
+        `${activeOrigin}/mobile/home?app=1`,
+        opts.signal
+      );
+      if (freshCf) {
+        response = await executeNetMirrorAxios(
+          providerContext,
+          method,
+          targetUrl,
+          buildRequestHeaders(activeOrigin, freshCf, opts, freshCf.sessionToken),
+          opts
+        );
+      }
+    }
+  }
+
+  return { response, baseUrl: activeOrigin };
+};
+
+const triggerNetMirrorUserver = async (
+  providerContext: ProviderContext,
+  baseUrl: string,
+  userverUrl: string,
+  initialCookie: string
+): Promise<boolean> => {
+  const { axios, kvStore } = providerContext;
+  let userverOrigin = "";
+  try {
+    userverOrigin = new URL(userverUrl).origin;
+  } catch {
+    userverOrigin = baseUrl.replace(/\/+$/, "");
+  }
+  const cfCacheKey = `netmirror_cf:${userverOrigin}`;
+
+  let cachedCf: { cookies: string; userAgent: string; ts: number } | undefined;
+  try {
+    if (kvStore) {
+      cachedCf = await kvStore.get<{ cookies: string; userAgent: string; ts: number }>(
+        cfCacheKey
+      );
+    }
+  } catch {}
+
+  if (!cachedCf && sharesRegistrableDomain(userverOrigin, baseUrl)) {
+    cachedCf = await readSiteCfSession(providerContext, baseUrl);
+  }
+
+  let initialRes: any;
+  try {
+    initialRes = await axios.get(userverUrl, {
       headers: {
-        "User-Agent": appUa,
-        "X-Requested-With": "com.netmirror.app",
+        "User-Agent": cachedCf?.userAgent || NETMIRROR_APP_UA,
+        Referer: `${baseUrl}/mobile/home?app=1`,
+        Cookie: mergeCookieHeaders(cachedCf?.cookies, initialCookie),
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       },
-      timeout: 8000,
+      maxRedirects: 0,
+      validateStatus: () => true,
+      timeout: 6000,
+    });
+  } catch (err: any) {
+    if (err?.response && isCloudflareChallenge(err.response)) {
+      initialRes = err.response;
+    } else {
+      return false;
+    }
+  }
+
+  if (!isCloudflareChallenge(initialRes)) {
+    return true;
+  }
+
+  try {
+    if (kvStore) {
+      await kvStore.delete(cfCacheKey);
+    }
+  } catch {}
+
+  if (typeof providerContext.openWebView !== "function") {
+    console.log(
+      "NetMirror userver requires Cloudflare WebView verification or manual t_hash_t in Provider Settings."
+    );
+    return false;
+  }
+
+  try {
+    const wafResult = await providerContext.openWebView(userverUrl, {
+      title: "Verify NetMirror",
+      description: "Complete the Cloudflare security check to unlock NetMirror.",
+      waitForCookie: "cf_clearance",
+      force: true,
+      timeoutMs: 120000,
     });
 
-    const setCookies =
-      homeRes.headers?.["set-cookie"] ||
-      homeRes.headers?.["x-set-cookie"] ||
-      [];
-    const cookiesArr = Array.isArray(setCookies) ? setCookies : [setCookies];
-    const initialCookie = cookiesArr
-      .map((c: string) => String(c).split(";")[0])
+    if (wafResult?.cookies && /cf_clearance=/i.test(wafResult.cookies) && kvStore) {
+      try {
+        await kvStore.set(cfCacheKey, {
+          cookies: wafResult.cookies,
+          userAgent: wafResult.userAgent || "",
+          ts: Date.now(),
+        });
+      } catch {}
+    }
+
+    await axios
+      .get(userverUrl, {
+        headers: {
+          ...(wafResult?.userAgent ? { "User-Agent": wafResult.userAgent } : {}),
+          Referer: `${baseUrl}/mobile/home?app=1`,
+          Cookie: mergeCookieHeaders(wafResult?.cookies, initialCookie),
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        maxRedirects: 0,
+        validateStatus: () => true,
+        timeout: 6000,
+      })
+      .catch(() => null);
+
+    return true;
+  } catch (err: any) {
+    const msg = String(err?.message || err || "");
+    if (/navigated to another website/i.test(msg)) {
+      return true;
+    }
+    return false;
+  }
+};
+
+export const unlockNetMirrorMobileSession = async (
+  providerContext: ProviderContext,
+  baseUrl: string,
+  options?: {
+    pollIntervalMs?: number;
+    maxWaitMs?: number;
+    maxWaitingClickPolls?: number;
+  }
+): Promise<string | undefined> => {
+  const { kvStore } = providerContext;
+  const pollIntervalMs = options?.pollIntervalMs ?? 2000;
+  const maxWaitMs = options?.maxWaitMs ?? 45000;
+  const maxWaitingClickPolls = options?.maxWaitingClickPolls ?? 5;
+
+  try {
+    const { response: homeRes, baseUrl: effectiveBaseUrl } = await netMirrorRequest(
+      providerContext,
+      {
+        method: "get",
+        baseUrl,
+        path: "/mobile/home?app=1",
+        extraHeaders: {
+          "X-Requested-With": "com.netmirror.app",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        timeout: 8000,
+        allowCloudflarePrompt: true,
+      }
+    );
+
+    if (isCloudflareChallenge(homeRes)) {
+      return undefined;
+    }
+
+    const initialCookie = getSetCookieList(homeRes.headers)
+      .map((c: string) => c.split(";")[0].trim())
       .filter(Boolean)
       .join("; ");
 
     // A session can already be verified (e.g. another mirror unlocked it).
     // Cache a returned token even when the page has no verification form.
-    for (const cookie of cookiesArr) {
-      const token = usableSessionToken(String(cookie).match(/t_hash_t=([^;]+)/)?.[1]);
-      if (token) {
-        if (kvStore) {
-          await kvStore.set("t_hash_t", token);
-          await kvStore.set("t_hash_t_data", { token, ts: Date.now() });
-        }
-        return token;
-      }
+    const directToken = extractHeaderSessionToken(homeRes.headers);
+    if (directToken) {
+      await persistSessionToken(kvStore, directToken);
+      return directToken;
     }
 
     const html = typeof homeRes.data === "string" ? homeRes.data : "";
     const matchAddHash = html.match(/data-addhash=["']([^"']+)["']/);
     const addhash = matchAddHash ? matchAddHash[1] : null;
 
-    if (!addhash) return undefined;
+    if (!addhash) {
+      const jarToken = await readJarSessionToken(providerContext, effectiveBaseUrl);
+      if (jarToken) {
+        await persistSessionToken(kvStore, jarToken);
+        return jarToken;
+      }
+      return undefined;
+    }
 
-    // Trigger the ad visit via userver
-    const hostDomain = baseUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-    const userverUrl = `https://userver.${hostDomain}/?hee5=${addhash}&a=y&t=${Math.random()}`;
-    await axios
-      .get(userverUrl, {
-        headers: {
-          "User-Agent": appUa,
-          Referer: `${baseUrl}/mobile/home?app=1`,
-          Cookie: initialCookie,
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        },
-        maxRedirects: 0,
-        validateStatus: () => true,
-        timeout: 5000,
-      })
-      .catch(() => {});
+    const { userverUrl, verifyUrl, verifyField } = extractNetMirrorVerifyConfig(
+      html,
+      effectiveBaseUrl,
+      addhash
+    );
 
-    // Poll mobile/verify2.php until verified (server timer runs ~20-25 seconds)
-    const pollCookie = [
-      "ext_name=ojplmecpdpgccookcobabopnaifgidhf",
-      `addhash=${encodeURIComponent(addhash)}`,
-      initialCookie,
-    ]
-      .filter(Boolean)
-      .join("; ");
+    const triggered = await triggerNetMirrorUserver(
+      providerContext,
+      effectiveBaseUrl,
+      userverUrl,
+      initialCookie
+    );
+    if (!triggered) {
+      return undefined;
+    }
 
+    // Poll verify endpoint until verified (server timer runs ~20-25 seconds)
+    const pollCookie = buildPollCookie(addhash, initialCookie);
+    const verifyOrigin = extractOrigin(verifyUrl) || effectiveBaseUrl;
     const startTime = Date.now();
     let verifiedToken: string | undefined;
+    let waitingClickCount = 0;
 
-    while (Date.now() - startTime < 45000) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+    while (Date.now() - startTime < maxWaitMs) {
+      if (pollIntervalMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      }
       try {
-        const vRes = await axios.post(
-          `${baseUrl}/mobile/verify2.php`,
-          `verify=${encodeURIComponent(addhash)}`,
-          {
-            headers: {
-              "User-Agent": appUa,
-              "X-Requested-With": "XMLHttpRequest",
-              "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-              Referer: `${baseUrl}/mobile/home`,
-              Origin: baseUrl,
-              Cookie: pollCookie,
-            },
-            validateStatus: () => true,
-            timeout: 5000,
-          }
-        );
+        const { response: vRes } = await netMirrorRequest(providerContext, {
+          method: "post",
+          baseUrl: verifyOrigin,
+          path: verifyUrl,
+          data: `${verifyField}=${encodeURIComponent(addhash)}`,
+          cookieStr: pollCookie,
+          extraHeaders: {
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            Referer: `${effectiveBaseUrl}/mobile/home`,
+            Origin: effectiveBaseUrl,
+          },
+          timeout: 5000,
+          allowCloudflarePrompt: false,
+        });
 
-        const vSetCookies =
-          vRes.headers?.["set-cookie"] ||
-          vRes.headers?.["x-set-cookie"] ||
-          [];
-        const vCookiesArr = Array.isArray(vSetCookies) ? vSetCookies : [vSetCookies];
-        for (const sc of vCookiesArr) {
-          if (typeof sc === "string" && sc.includes("t_hash_t=")) {
-            const tokenMatch = sc.match(/t_hash_t=([^;]+)/);
-            if (tokenMatch && !tokenMatch[1].includes("::99")) {
-              verifiedToken = decodeURIComponent(tokenMatch[1]);
-              break;
-            }
-          }
-        }
+        const vData = parseJsonBody<{ statusup?: string; c?: string }>(vRes.data);
+        verifiedToken =
+          extractHeaderSessionToken(vRes.headers) ||
+          (await readJarSessionToken(providerContext, effectiveBaseUrl));
 
         if (verifiedToken) {
           break;
         }
 
-        if (vRes.data?.statusup === "All Done") {
+        if (isCloudflareChallenge(vRes)) {
+          break;
+        }
+
+        const statusUp = vData?.statusup || "";
+        if (statusUp.toLowerCase().includes("all done")) {
           // In the browser, 'location.reload()' is called upon 'All Done', which refreshes the cookie
-          const reloadRes = await axios
-            .get(`${baseUrl}/mobile/home?app=1`, {
-              headers: {
-                "User-Agent": appUa,
-                "X-Requested-With": "com.netmirror.app",
-                Cookie: pollCookie,
-              },
-              timeout: 6000,
-            })
+          const reloadRes = await netMirrorRequest(providerContext, {
+            method: "get",
+            baseUrl: effectiveBaseUrl,
+            path: "/mobile/home?app=1",
+            cookieStr: pollCookie,
+            extraHeaders: {
+              "X-Requested-With": "com.netmirror.app",
+              Accept:
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+            timeout: 6000,
+            allowCloudflarePrompt: false,
+          })
+            .then((r) => r.response)
             .catch(() => null);
 
-          const rSetCookies =
-            reloadRes?.headers?.["set-cookie"] ||
-            reloadRes?.headers?.["x-set-cookie"] ||
-            [];
-          const rCookiesArr = Array.isArray(rSetCookies) ? rSetCookies : [rSetCookies];
-          for (const sc of rCookiesArr) {
-            if (typeof sc === "string" && sc.includes("t_hash_t=")) {
-              const tokenMatch = sc.match(/t_hash_t=([^;]+)/);
-              if (tokenMatch && !tokenMatch[1].includes("::99")) {
-                verifiedToken = decodeURIComponent(tokenMatch[1]);
-                break;
-              }
-            }
-          }
+          verifiedToken =
+            extractHeaderSessionToken(reloadRes?.headers) ||
+            (await readJarSessionToken(providerContext, effectiveBaseUrl));
           break;
+        }
+
+        if (/waiting for your ads click/i.test(statusUp)) {
+          waitingClickCount++;
+          if (waitingClickCount >= maxWaitingClickPolls) {
+            break;
+          }
+        } else {
+          waitingClickCount = 0;
         }
       } catch {}
     }
 
-    if (verifiedToken && kvStore) {
-      await kvStore.set("t_hash_t", verifiedToken);
-      await kvStore.set("t_hash_t_data", { token: verifiedToken, ts: Date.now() });
+    if (verifiedToken) {
+      await persistSessionToken(kvStore, verifiedToken);
     }
 
     return verifiedToken;
@@ -255,11 +1086,17 @@ export const getNetMirrorCookie = async (
     }
   } catch {}
 
+  if (!t_hash_t) {
+    t_hash_t = await readJarSessionToken(providerContext, baseUrl);
+    if (t_hash_t) {
+      await persistSessionToken(kvStore, t_hash_t);
+    }
+  }
+
   if (!t_hash_t && unlockIfMissing) {
     t_hash_t = await unlockSharedSession(providerContext, baseUrl);
-    if (t_hash_t && kvStore) {
-      await kvStore.set("t_hash_t", t_hash_t);
-      await kvStore.set("t_hash_t_data", { token: t_hash_t, ts: Date.now() });
+    if (t_hash_t) {
+      await persistSessionToken(kvStore, t_hash_t);
     }
   }
 
@@ -281,16 +1118,7 @@ export const resolveNewTvApiBase = async (
     }
   } catch {}
 
-  const domains = [
-    "https://mobiledetects.com",
-    "https://mobiledetect.app",
-    "https://mobidetect.art",
-    "https://mobidetect.cc",
-    "https://mobidetect.shop",
-    "https://mobidetects.top",
-  ];
-
-  for (const domain of domains) {
+  for (const domain of NETMIRROR_DISCOVERY_DOMAINS) {
     try {
       const res = await axios.get(`${domain}/checknewtv.php`, {
         headers: {
@@ -302,14 +1130,10 @@ export const resolveNewTvApiBase = async (
         timeout: 4000,
       });
 
-      const tokenHash = res.data?.token_hash;
+      const tokenHash = parseJsonBody<{ token_hash?: string }>(res.data)?.token_hash;
       if (tokenHash) {
-        const decoded =
-          typeof atob === "function"
-            ? atob(tokenHash)
-            : Buffer.from(tokenHash, "base64").toString("utf-8");
-        const apiBase = decoded.trim().replace(/\/+$/, "");
-        if (apiBase.startsWith("http")) {
+        const apiBase = decodeBase64Utf8(tokenHash).trim().replace(/\/+$/, "");
+        if (extractOrigin(apiBase)) {
           if (kvStore) {
             await kvStore.set("newtv_api_base", { apiBase, ts: Date.now() });
           }
@@ -360,21 +1184,34 @@ export const netMirrorSearch = async ({
 }): Promise<Post[]> => {
   try {
     if (page > 1) return [];
-    const { axios } = providerContext;
     const baseUrl = await getNetMirrorBaseUrl(providerContext);
     const query = searchQuery?.trim();
     if (!query) return [];
 
     const cookies = await getNetMirrorCookie(providerContext, prefix);
     const t = Math.round(Date.now() / 1000);
-    const url = `${baseUrl}/mobile/search.php?s=${encodeURIComponent(query)}&t=${t}`;
+    const searchPath = `/mobile/search.php?s=${encodeURIComponent(query)}&t=${t}`;
 
-    const res = await axios.get(url, {
+    const { response: res } = await netMirrorRequest(providerContext, {
+      method: "get",
+      baseUrl,
+      path: searchPath,
+      cookieStr: cookies,
       signal,
-      headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+      allowCloudflarePrompt: true,
     });
 
-    const results = res.data?.searchResult || [];
+    if (
+      !res ||
+      res.status < 200 ||
+      res.status >= 300 ||
+      isCloudflareChallenge(res)
+    ) {
+      return [];
+    }
+
+    const body = parseJsonBody<{ searchResult?: any[] }>(res.data);
+    const results = body?.searchResult || [];
     const catalog: Post[] = [];
 
     for (const item of results) {
@@ -413,6 +1250,7 @@ interface HomeTray {
 }
 
 const homeTrayCache = new Map<string, { trays: HomeTray[]; timestamp: number }>();
+const inFlightHomeTrays = new Map<string, Promise<HomeTray[]>>();
 const titleCache = new Map<string, string>();
 
 const parseHtmlTrays = (html: string, cheerio: any): HomeTray[] => {
@@ -494,98 +1332,147 @@ export const getCachedHomeTrays = async (
   providerContext: ProviderContext,
   prefix: NetMirrorOtt
 ): Promise<HomeTray[]> => {
-  const cached = homeTrayCache.get(prefix);
+  const baseUrl = await getNetMirrorBaseUrl(providerContext);
+  const cacheKey = `${baseUrl}|${prefix}`;
+  const cached = homeTrayCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < 900000) {
     return cached.trays;
   }
 
-  try {
-    const { axios, cheerio } = providerContext;
-    const baseUrl = await getNetMirrorBaseUrl(providerContext);
-    // First ask the site with the author-scoped cookie jar. A sibling mirror
-    // may already have verified this domain, even when this provider's KV is
-    // empty. The HTTP layer adds that cookie automatically.
-    let cookies = await getNetMirrorCookie(providerContext, prefix, false);
-    const url = `${baseUrl}/mobile/home?app=1`;
+  const existingRequest = inFlightHomeTrays.get(cacheKey);
+  if (existingRequest) {
+    return existingRequest;
+  }
 
-    const homeHeaders = {
-      ...getNetMirrorMobileHeaders(baseUrl, cookies),
-      Accept:
-        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-      "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-      "X-Requested-With": "XMLHttpRequest",
-      Referer: `${baseUrl}/mobile/home?app=1`,
-    };
+  const requestPromise = (async (): Promise<HomeTray[]> => {
+    try {
+      const { cheerio } = providerContext;
+      // First ask the site with the author-scoped cookie jar. A sibling mirror
+      // may already have verified this domain, even when this provider's KV is
+      // empty. The HTTP layer adds that cookie automatically.
+      let cookies = await getNetMirrorCookie(providerContext, prefix, false);
+      const path = "/mobile/home?app=1";
 
-    const res = await axios.get(url, {
-      headers: homeHeaders,
-      timeout: 10000,
-    });
+      const homeAcceptHeaders = {
+        Accept:
+          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+        "X-Requested-With": "XMLHttpRequest",
+      };
 
-    const html = typeof res.data === "string" ? res.data : "";
-    let trays: HomeTray[] = parseHtmlTrays(html, cheerio);
-
-    // If home page returned the ad verification screen (data-addhash) or 0 trays because session is unverified:
-    if (
-      trays.length === 0 &&
-      (html.includes("data-addhash") || html.includes("verify2.php") ||
-        !cookies.includes("t_hash_t="))
-    ) {
-      if (providerContext.kvStore) {
-        try {
-          await providerContext.kvStore.delete("t_hash_t");
-          await providerContext.kvStore.delete("t_hash_t_data");
-        } catch {}
-      }
-
-      const newCookie = await unlockSharedSession(providerContext, baseUrl);
-
-      if (newCookie && !newCookie.includes("::99")) {
-        const freshCookies = `t_hash_t=${newCookie}; hd=on; ott=${prefix === "hs" ? "dp" : prefix === "pv" ? "pv" : "nf"}`;
-        cookies = freshCookies;
-        const retryRes = await axios.get(url, {
-          headers: {
-            ...getNetMirrorMobileHeaders(baseUrl, freshCookies),
-            Accept:
-              "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-            "X-Requested-With": "XMLHttpRequest",
+      const { response: res, baseUrl: effectiveBaseUrl } = await netMirrorRequest(
+        providerContext,
+        {
+          method: "get",
+          baseUrl,
+          path,
+          cookieStr: cookies,
+          extraHeaders: {
+            ...homeAcceptHeaders,
             Referer: `${baseUrl}/mobile/home?app=1`,
           },
           timeout: 10000,
-        });
-        trays = parseHtmlTrays(retryRes.data, cheerio);
-      }
-    }
-
-    if (prefix === "hs") {
-      try {
-        const hsCookies = cookies.replace("ott=dp", "ott=hs").replace("ott=nf", "ott=hs");
-        const hsRes = await axios.get(url, {
-          headers: {
-            ...homeHeaders,
-            Cookie: hsCookies,
-          },
-          timeout: 10000,
-        });
-        const hsTrays = parseHtmlTrays(hsRes.data, cheerio);
-        for (const ht of hsTrays) {
-          if (!trays.some((t) => t.title.toLowerCase() === ht.title.toLowerCase())) {
-            trays.push(ht);
-          }
+          allowCloudflarePrompt: true,
         }
-      } catch {}
+      );
+
+      if (isCloudflareChallenge(res)) {
+        return cached ? cached.trays : [];
+      }
+
+      const html = typeof res.data === "string" ? res.data : "";
+      let trays: HomeTray[] = parseHtmlTrays(html, cheerio);
+
+      // If home page returned the ad verification screen (data-addhash) or 0 trays because session is unverified:
+      if (
+        trays.length === 0 &&
+        (html.includes("data-addhash") ||
+          html.includes("verify2.php") ||
+          !cookies.includes("t_hash_t="))
+      ) {
+        if (providerContext.kvStore) {
+          try {
+            await providerContext.kvStore.delete("t_hash_t");
+            await providerContext.kvStore.delete("t_hash_t_data");
+          } catch {}
+        }
+
+        const newCookie = await unlockSharedSession(providerContext, effectiveBaseUrl);
+
+        if (newCookie && !newCookie.includes("::99")) {
+          const freshCookies = `t_hash_t=${newCookie}; hd=on; ott=${
+            prefix === "hs" ? "dp" : prefix === "pv" ? "pv" : "nf"
+          }`;
+          cookies = freshCookies;
+          const { response: retryRes } = await netMirrorRequest(providerContext, {
+            method: "get",
+            baseUrl: effectiveBaseUrl,
+            path,
+            cookieStr: freshCookies,
+            extraHeaders: {
+              ...homeAcceptHeaders,
+              Referer: `${effectiveBaseUrl}/mobile/home?app=1`,
+            },
+            timeout: 10000,
+            allowCloudflarePrompt: false,
+          });
+          trays = parseHtmlTrays(
+            typeof retryRes?.data === "string" ? retryRes.data : "",
+            cheerio
+          );
+        }
+      }
+
+      if (prefix === "hs") {
+        try {
+          const hsCookies = cookies
+            .replace("ott=dp", "ott=hs")
+            .replace("ott=nf", "ott=hs");
+          const { response: hsRes } = await netMirrorRequest(providerContext, {
+            method: "get",
+            baseUrl: effectiveBaseUrl,
+            path,
+            cookieStr: hsCookies,
+            extraHeaders: {
+              ...homeAcceptHeaders,
+              Referer: `${effectiveBaseUrl}/mobile/home?app=1`,
+            },
+            timeout: 10000,
+            allowCloudflarePrompt: false,
+          });
+          const hsTrays = parseHtmlTrays(
+            typeof hsRes?.data === "string" ? hsRes.data : "",
+            cheerio
+          );
+          for (const ht of hsTrays) {
+            if (!trays.some((t) => t.title.toLowerCase() === ht.title.toLowerCase())) {
+              trays.push(ht);
+            }
+          }
+        } catch {}
+      }
+
+      if (trays.length > 0) {
+        const entry = { trays, timestamp: Date.now() };
+        homeTrayCache.set(`${effectiveBaseUrl}|${prefix}`, entry);
+        if (effectiveBaseUrl !== baseUrl) {
+          homeTrayCache.set(cacheKey, entry);
+        }
+        return trays;
+      }
+    } catch (err) {
+      console.error(`getCachedHomeTrays error [${prefix}]:`, err);
     }
 
-    if (trays.length > 0) {
-      homeTrayCache.set(prefix, { trays, timestamp: Date.now() });
-      return trays;
+    return cached ? cached.trays : [];
+  })().finally(() => {
+    if (inFlightHomeTrays.get(cacheKey) === requestPromise) {
+      inFlightHomeTrays.delete(cacheKey);
     }
-  } catch (err) {
-    console.error(`getCachedHomeTrays error [${prefix}]:`, err);
-  }
+  });
 
-  return cached ? cached.trays : [];
+  inFlightHomeTrays.set(cacheKey, requestPromise);
+  return requestPromise;
 };
 
 export const netMirrorGetPosts = async ({
@@ -679,6 +1566,7 @@ export const netMirrorGetPosts = async ({
     }
 
     if (matchedTray && matchedTray.items.length > 0) {
+      const effectiveBaseUrl = await getNetMirrorBaseUrl(providerContext);
       const cookies = await getNetMirrorCookie(providerContext, prefix);
 
       // Most trays include a usable image alt title. Avoid a request per card
@@ -691,12 +1579,20 @@ export const netMirrorGetPosts = async ({
         await Promise.all(
           itemsToFetch.map(async (it) => {
             try {
-              const postUrl = `${baseUrl}/mobile/${prefixPath}post.php?id=${it.id}&t=${t}`;
-              const postRes = await axios.get(postUrl, {
-                headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+              const { response: postRes } = await netMirrorRequest(providerContext, {
+                method: "get",
+                baseUrl: effectiveBaseUrl,
+                path: `/mobile/${prefixPath}post.php?id=${it.id}&t=${t}`,
+                cookieStr: cookies,
                 timeout: 6000,
+                allowCloudflarePrompt: false,
               });
-              const tData = postRes.data;
+              const tData =
+                postRes.status >= 200 &&
+                postRes.status < 300 &&
+                !isCloudflareChallenge(postRes)
+                  ? parseJsonBody<{ title?: string }>(postRes.data)
+                  : null;
               if (tData && tData.title) {
                 titleCache.set(it.id, tData.title);
               }
@@ -723,15 +1619,22 @@ export const netMirrorGetPosts = async ({
     }
 
     // 3. Fallback: query search.php?s=
+    const effectiveBaseUrl = await getNetMirrorBaseUrl(providerContext);
     const cookies = await getNetMirrorCookie(providerContext, prefix, false);
-    const url = `${baseUrl}/mobile/search.php?s=${encodeURIComponent(filter)}&t=${t}`;
-
-    const res = await axios.get(url, {
+    const { response: res } = await netMirrorRequest(providerContext, {
+      method: "get",
+      baseUrl: effectiveBaseUrl,
+      path: `/mobile/search.php?s=${encodeURIComponent(filter)}&t=${t}`,
+      cookieStr: cookies,
       signal,
-      headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+      allowCloudflarePrompt: false,
     });
 
-    const results = res.data?.searchResult || [];
+    const searchData =
+      res && res.status >= 200 && res.status < 300 && !isCloudflareChallenge(res)
+        ? parseJsonBody<{ searchResult?: any[] }>(res.data)
+        : null;
+    const results = searchData?.searchResult || [];
     const catalog: Post[] = [];
 
     for (const item of results) {
@@ -773,6 +1676,50 @@ export const netMirrorGetPosts = async ({
     return [];
   }
 };
+
+const isInvalidSessionBody = (body: any): boolean => {
+  if (!body || typeof body !== "object") return false;
+  const errorText = typeof body.error === "string" ? body.error : "";
+  return /invalid\s+user|session\s+expired/i.test(errorText);
+};
+
+const refreshNetMirrorSessionCookie = async (
+  providerContext: ProviderContext,
+  baseUrl: string,
+  prefix: NetMirrorOtt
+): Promise<string | undefined> => {
+  if (providerContext.kvStore) {
+    try {
+      await providerContext.kvStore.delete("t_hash_t");
+      await providerContext.kvStore.delete("t_hash_t_data");
+    } catch {}
+  }
+  const freshToken = await unlockSharedSession(providerContext, baseUrl);
+  if (!freshToken || freshToken.includes("::99")) return undefined;
+  return `t_hash_t=${freshToken}; hd=on; ott=${
+    prefix === "hs" ? "dp" : prefix === "pv" ? "pv" : "nf"
+  }`;
+};
+
+function readTitleResponse(response: any, section: "details" | "episodes") {
+  if (!response || response.status < 200 || response.status >= 300) {
+    const reason = response?.status ? `HTTP ${response.status}` : "no response";
+    throw new Error(`NetMirror could not load ${section} (${reason}).`);
+  }
+  if (isCloudflareChallenge(response)) {
+    throw new Error(`NetMirror requires verification to load ${section}.`);
+  }
+  const body = parseJsonBody(response.data);
+  if (isInvalidSessionBody(body)) {
+    throw new Error(
+      `NetMirror session is invalid or expired. Verify NetMirror or update t_hash_t in Provider Settings.`
+    );
+  }
+  if (!body || body.success === false || body.error) {
+    throw new Error(`NetMirror returned invalid ${section}.`);
+  }
+  return parseJsonBody(body.data) ?? body;
+}
 
 export const netMirrorGetMeta = async ({
   link,
@@ -826,66 +1773,86 @@ export const netMirrorGetMeta = async ({
   let type = "movie";
   const linkList: Link[] = [];
 
-  try {
-    const postUrl = `${baseUrl}/mobile/${prefixPath}post.php?id=${id}&t=${t}`;
-    const res = await axios.get(postUrl, {
-      headers: getNetMirrorMobileHeaders(baseUrl, cookies),
-    });
-    const data = res.data;
-
-    if (data) {
-      title = data.title || title;
-      synopsis = data.desc || "";
-      if (data.year) tags.push(String(data.year));
-      if (typeof data.genre === "string") {
-        data.genre.split(",").forEach((g: string) => {
-          const trimmed = g.trim();
-          if (trimmed) tags.push(trimmed);
-        });
-      }
-      if (typeof data.match === "string" && data.match.includes("IMDb")) {
-        tags.push(data.match);
-      }
-      if (typeof data.cast === "string") {
-        cast = data.cast.split(",").map((c: string) => c.trim()).filter(Boolean);
-      }
-
-      if (Array.isArray(data.season) && data.season.length > 0) {
-        type = "series";
-        data.season.forEach((s: any) => {
-          const sNum = String(s.s || s.name || "1").replace(/[^0-9]/g, "") || "1";
-          linkList.push({
-            title: `Season ${s.s || s.name || "1"}`,
-            episodesLink: `${s.id}|${id}|${prefix}|${encodeURIComponent(title)}|${sNum}`,
-          });
-        });
-      } else if (Array.isArray(data.episodes) && data.episodes.length > 0) {
-        type = "series";
-        linkList.push({
-          title: "Season 1",
-          episodesLink: `${id}|${id}|${prefix}|${encodeURIComponent(title)}|1`,
-        });
-      } else {
-        type = "movie";
-        linkList.push({
-          title: title || "Movie",
-          directLinks: [
-            {
-              title: title || "Movie",
-              link: `${id}|${prefix}|${encodeURIComponent(title)}`,
-              type: "movie",
-            },
-          ],
-        });
-      }
+  let { response: res, baseUrl: effectiveBaseUrl } = await netMirrorRequest(
+    providerContext,
+    {
+      method: "get",
+      baseUrl,
+      path: `/mobile/${prefixPath}post.php?id=${id}&t=${t}`,
+      cookieStr: cookies,
+      allowCloudflarePrompt: true,
     }
-  } catch (err) {
-    console.error(`netMirrorGetMeta post.php error [${prefix}]:`, err);
+  );
+  if (isInvalidSessionBody(parseJsonBody(res?.data))) {
+    const freshCookies = await refreshNetMirrorSessionCookie(
+      providerContext,
+      effectiveBaseUrl,
+      prefix
+    );
+    if (freshCookies) {
+      ({ response: res } = await netMirrorRequest(providerContext, {
+        method: "get",
+        baseUrl: effectiveBaseUrl,
+        path: `/mobile/${prefixPath}post.php?id=${id}&t=${t}`,
+        cookieStr: freshCookies,
+        allowCloudflarePrompt: false,
+      }));
+    }
+  }
+  const data = readTitleResponse(res, "details");
+  const validSeasons = Array.isArray(data.season)
+    ? data.season.filter((s: any) => s && typeof s === "object" && Boolean(s.id))
+    : [];
+  const validEpisodes = Array.isArray(data.episodes)
+    ? data.episodes.filter((ep: any) => ep && typeof ep === "object" && Boolean(ep.id))
+    : [];
+  const isExplicitMovie =
+    typeof data.type === "string" && /^(m|movie)$/i.test(data.type.trim());
+  const isSelfMoviePlaceholder =
+    validEpisodes.length === 1 &&
+    String(validEpisodes[0].id) === String(id) &&
+    !validEpisodes[0].ep;
+
+  if (!data.title && !data.desc && validSeasons.length === 0 && validEpisodes.length === 0) {
+    throw new Error("NetMirror returned empty title details.");
   }
 
+  title = data.title || title;
+  synopsis = data.desc || "";
+  if (data.year) tags.push(String(data.year));
+  if (typeof data.genre === "string") {
+    data.genre.split(",").forEach((g: string) => {
+      const trimmed = g.trim();
+      if (trimmed) tags.push(trimmed);
+    });
+  }
+  if (typeof data.match === "string" && data.match.includes("IMDb")) {
+    tags.push(data.match);
+  }
+  if (typeof data.cast === "string") {
+    cast = data.cast.split(",").map((c: string) => c.trim()).filter(Boolean);
+  }
 
-
-  if (linkList.length === 0) {
+  if (validSeasons.length > 0) {
+    type = "series";
+    validSeasons.forEach((s: any) => {
+      const sNum = String(s.s || s.name || "1").replace(/[^0-9]/g, "") || "1";
+      const seasonNumber = toValidSeason(sNum);
+      linkList.push({
+        ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+        title: `Season ${s.s || s.name || "1"}`,
+        episodesLink: `${s.id}|${id}|${prefix}|${encodeURIComponent(title)}|${sNum}`,
+      });
+    });
+  } else if (!isExplicitMovie && !isSelfMoviePlaceholder && validEpisodes.length > 0) {
+    type = "series";
+    linkList.push({
+      seasonNumber: 1,
+      title: "Season 1",
+      episodesLink: `${id}|${id}|${prefix}|${encodeURIComponent(title)}|1`,
+    });
+  } else {
+    type = "movie";
     linkList.push({
       title: title || "Movie",
       directLinks: [
@@ -953,20 +1920,49 @@ export const netMirrorGetEpisodes = async ({
   const prefixPath = prefix ? `${prefix}/` : "";
   const episodeList: EpisodeLink[] = [];
 
+  let effectiveBaseUrl = baseUrl;
   let page = 1;
   let hasMorePages = true;
 
   while (hasMorePages && page <= 6) {
     try {
-      const url = `${baseUrl}/mobile/${prefixPath}episodes.php?s=${sid}&series=${seriesId}&t=${t}&page=${page}`;
-      const res = await axios.get(url, {
+      const reqResult = await netMirrorRequest(providerContext, {
+        method: "get",
+        baseUrl: effectiveBaseUrl,
+        path: `/mobile/${prefixPath}episodes.php?s=${sid}&series=${seriesId}&t=${t}&page=${page}`,
+        cookieStr: cookies,
         signal,
-        headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+        allowCloudflarePrompt: page === 1,
       });
-      const data = res.data;
+      effectiveBaseUrl = reqResult.baseUrl;
+      let episodeResponse = reqResult.response;
+      if (page === 1 && isInvalidSessionBody(parseJsonBody(episodeResponse?.data))) {
+        const freshCookies = await refreshNetMirrorSessionCookie(
+          providerContext,
+          effectiveBaseUrl,
+          prefix
+        );
+        if (freshCookies) {
+          episodeResponse = (
+            await netMirrorRequest(providerContext, {
+              method: "get",
+              baseUrl: effectiveBaseUrl,
+              path: `/mobile/${prefixPath}episodes.php?s=${sid}&series=${seriesId}&t=${t}&page=${page}`,
+              cookieStr: freshCookies,
+              signal,
+              allowCloudflarePrompt: false,
+            })
+          ).response;
+        }
+      }
+      const data = readTitleResponse(episodeResponse, "episodes");
+      if (!Array.isArray(data.episodes)) {
+        throw new Error("NetMirror returned invalid episodes.");
+      }
 
-      if (Array.isArray(data?.episodes) && data.episodes.length > 0) {
+      if (data.episodes.length > 0) {
         data.episodes.forEach((episode: any) => {
+          if (!episode || typeof episode !== "object" || !episode.id) return;
           const epNum =
             String(episode?.ep || "").replace(/[^0-9]/g, "").trim() ||
             `${episodeList.length + 1}`;
@@ -976,7 +1972,11 @@ export const netMirrorGetEpisodes = async ({
           const epTitle = episode?.t
             ? `Episode ${epNum}: ${episode.t}`
             : `Episode ${epNum}`;
+          const validSeason = toValidSeason(sNum);
+          const validEpisode = toValidEpisode(episode?.ep != null ? epNum : undefined);
           episodeList.push({
+            ...(validSeason !== undefined ? { seasonNumber: validSeason } : {}),
+            ...(validEpisode !== undefined ? { episodeNumber: validEpisode } : {}),
             title: epTitle,
             link: `${episode?.id}|${prefix}|${encodeURIComponent(seriesTitle)}|${sNum}|${epNum}`,
             description: episode?.ep_desc || undefined,
@@ -992,19 +1992,42 @@ export const netMirrorGetEpisodes = async ({
         hasMorePages = false;
       }
     } catch (err) {
+      if (signal?.aborted || episodeList.length === 0) throw err;
       console.error(`netMirrorGetEpisodes error [${prefix}]:`, err);
       break;
     }
   }
 
-  if (episodeList.length === 0 && sid) {
-    episodeList.push({
-      title: "Episode 1",
-      link: `${sid}|${prefix}|${encodeURIComponent(seriesTitle)}|${seasonNumber}|1`,
-    });
-  }
-
   return episodeList;
+};
+
+const buildStreamPlaybackHeaders = async (
+  providerContext: ProviderContext,
+  baseUrl: string,
+  cookies?: string
+): Promise<Record<string, string>> => {
+  const normalizedOrigin = extractOrigin(baseUrl) || baseUrl.replace(/\/+$/, "");
+  const cachedCf = await readSiteCfSession(providerContext, normalizedOrigin);
+  let jarCfCookie: string | undefined;
+  try {
+    if (providerContext.getCookies) {
+      const siteCookies = await providerContext.getCookies(normalizedOrigin);
+      if (siteCookies?.cf_clearance) {
+        jarCfCookie = `cf_clearance=${siteCookies.cf_clearance}`;
+      }
+    }
+  } catch {}
+
+  const mergedCookie = mergeCookieHeaders(
+    jarCfCookie,
+    cachedCf?.cookies,
+    cookies
+  );
+  return getNetMirrorMobileHeaders(
+    normalizedOrigin,
+    mergedCookie,
+    cachedCf?.userAgent
+  );
 };
 
 export const netMirrorGetStream = async ({
@@ -1024,6 +2047,7 @@ export const netMirrorGetStream = async ({
 }): Promise<Stream[]> => {
   const { axios } = providerContext;
   const baseUrl = await getNetMirrorBaseUrl(providerContext);
+  let effectiveBaseUrl = baseUrl;
 
   let id = rawId;
   let prefix = defaultPrefix;
@@ -1056,14 +2080,22 @@ export const netMirrorGetStream = async ({
         const cookies = await getNetMirrorCookie(providerContext, prefix);
         const prefixPath = prefix ? `${prefix}/` : "";
         const t = Math.round(Date.now() / 1000);
-        const postRes = await axios.get(
-          `${baseUrl}/mobile/${prefixPath}post.php?id=${id}&t=${t}`,
-          {
-            headers: getNetMirrorMobileHeaders(baseUrl, cookies),
-            timeout: 3000,
-          }
-        );
-        const pData = postRes.data;
+        const postReq = await netMirrorRequest(providerContext, {
+          method: "get",
+          baseUrl: effectiveBaseUrl,
+          path: `/mobile/${prefixPath}post.php?id=${id}&t=${t}`,
+          cookieStr: cookies,
+          signal,
+          timeout: 3000,
+          allowCloudflarePrompt: true,
+        });
+        effectiveBaseUrl = postReq.baseUrl;
+        const pData =
+          postReq.response.status >= 200 &&
+          postReq.response.status < 300 &&
+          !isCloudflareChallenge(postReq.response)
+            ? parseJsonBody(postReq.response.data)
+            : null;
         if (pData?.title) {
           title = pData.title;
           titleCache.set(id, title);
@@ -1092,19 +2124,38 @@ export const netMirrorGetStream = async ({
 
     // 1. Primary Native Mobile App Playlist flow: try with prefixPath first, then generic fallback
     let plData: any = null;
-    const plUrlsToTry = [
-      ...(prefixPath ? [`${baseUrl}/mobile/${prefixPath}playlist.php?id=${id}&t=${encodeURIComponent(title || "Title")}&tm=${tm}`] : []),
-      `${baseUrl}/mobile/playlist.php?id=${id}&t=${encodeURIComponent(title || "Title")}&tm=${tm}`,
+    const plPathsToTry = [
+      ...(prefixPath
+        ? [
+            `/mobile/${prefixPath}playlist.php?id=${id}&t=${encodeURIComponent(
+              title || "Title"
+            )}&tm=${tm}`,
+          ]
+        : []),
+      `/mobile/playlist.php?id=${id}&t=${encodeURIComponent(title || "Title")}&tm=${tm}`,
     ];
 
-    for (const plUrl of plUrlsToTry) {
+    for (const plPath of plPathsToTry) {
       try {
-        const mPlRes = await axios.get(plUrl, {
+        const plReq = await netMirrorRequest(providerContext, {
+          method: "get",
+          baseUrl: effectiveBaseUrl,
+          path: plPath,
+          cookieStr: cookies,
           signal,
-          headers: getNetMirrorMobileHeaders(baseUrl, cookies),
           timeout: 6000,
+          allowCloudflarePrompt: true,
         });
-        const resData = Array.isArray(mPlRes.data) ? mPlRes.data[0] : mPlRes.data;
+        effectiveBaseUrl = plReq.baseUrl;
+        if (
+          plReq.response.status < 200 ||
+          plReq.response.status >= 300 ||
+          isCloudflareChallenge(plReq.response)
+        ) {
+          continue;
+        }
+        const parsed = parseJsonBody(plReq.response.data);
+        const resData = Array.isArray(parsed) ? parsed[0] : parsed;
         if (resData && Array.isArray(resData.sources) && resData.sources.length > 0) {
           plData = resData;
           break;
@@ -1112,48 +2163,59 @@ export const netMirrorGetStream = async ({
       } catch {}
     }
 
-    // 2. Secondary Native play.php -> playlist.php flow on net77.cc
+    // 2. Secondary Native play.php -> playlist.php flow on current mirror host
     if (!plData || !Array.isArray(plData.sources)) {
       try {
-        const nativeHost = "https://net77.cc";
-        const playRes = await axios.post(
-          `${nativeHost}/play.php`,
-          `id=${id}`,
-          {
-            signal,
-            headers: {
-              "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-              Origin: nativeHost,
-              Referer: `${nativeHost}/home`,
-              Cookie: cookies,
-              "X-Requested-With": "XMLHttpRequest",
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
-            },
-            timeout: 5000,
-          }
-        );
+        const playReq = await netMirrorRequest(providerContext, {
+          method: "post",
+          baseUrl: effectiveBaseUrl,
+          path: "/play.php",
+          data: `id=${id}`,
+          cookieStr: cookies,
+          extraHeaders: {
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+          },
+          signal,
+          timeout: 5000,
+          allowCloudflarePrompt: false,
+        });
+        effectiveBaseUrl = playReq.baseUrl;
 
-        const playData = playRes.data;
+        const playData =
+          playReq.response.status >= 200 &&
+          playReq.response.status < 300 &&
+          !isCloudflareChallenge(playReq.response)
+            ? parseJsonBody<{ h?: string }>(playReq.response.data)
+            : null;
         if (playData && playData.h) {
-          const playlistUrl = `${nativeHost}/playlist.php?id=${id}&t=${encodeURIComponent(
+          const playlistPath = `/playlist.php?id=${id}&t=${encodeURIComponent(
             title || "Title"
           )}&tm=${tm}&h=${encodeURIComponent(playData.h)}`;
 
-          const plRes = await axios.get(playlistUrl, {
-            signal,
-            headers: {
+          const plReq = await netMirrorRequest(providerContext, {
+            method: "get",
+            baseUrl: effectiveBaseUrl,
+            path: playlistPath,
+            cookieStr: cookies,
+            extraHeaders: {
               Accept: "application/json, text/javascript, */*; q=0.01",
-              Referer: `${nativeHost}/home`,
-              Origin: nativeHost,
-              Cookie: cookies,
               "X-Requested-With": "XMLHttpRequest",
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             },
+            signal,
             timeout: 5000,
+            allowCloudflarePrompt: false,
           });
+          effectiveBaseUrl = plReq.baseUrl;
 
-          plData = Array.isArray(plRes.data) ? plRes.data[0] : plRes.data;
+          if (
+            plReq.response.status >= 200 &&
+            plReq.response.status < 300 &&
+            !isCloudflareChallenge(plReq.response)
+          ) {
+            const parsedPl = parseJsonBody(plReq.response.data);
+            plData = Array.isArray(parsedPl) ? parsedPl[0] : parsedPl;
+          }
         }
       } catch {}
     }
@@ -1176,16 +2238,27 @@ export const netMirrorGetStream = async ({
         });
       }
 
+      const resolveStreamFileUrl = (rawFile: string): string => {
+        if (rawFile.startsWith("//")) return `https:${rawFile}`;
+        if (/^https?:\/\//i.test(rawFile)) return rawFile;
+        return `${effectiveBaseUrl}${rawFile.startsWith("/") ? "" : "/"}${rawFile}`;
+      };
+
+      let streamHeaders = await buildStreamPlaybackHeaders(
+        providerContext,
+        effectiveBaseUrl,
+        cookies
+      );
+
       // Quick check of the first source to detect unverified session / 220884
       let hadAbuseVideo = false;
       const firstSource = plData.sources[0];
       if (firstSource && firstSource.file) {
-        let testUrl = firstSource.file;
-        if (!testUrl.startsWith("http")) testUrl = `${baseUrl}${testUrl}`;
+        const testUrl = resolveStreamFileUrl(firstSource.file);
         try {
           const checkRes = await axios.get(testUrl, {
             signal,
-            headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+            headers: streamHeaders,
             timeout: 2500,
           });
           const content = typeof checkRes.data === "string" ? checkRes.data : "";
@@ -1198,10 +2271,9 @@ export const netMirrorGetStream = async ({
       let validSources: any[] = [];
       if (!hadAbuseVideo) {
         for (const s of plData.sources) {
-          let fUrl = s.file || "";
+          const fUrl = s.file || "";
           if (!fUrl) continue;
-          if (!fUrl.startsWith("http")) fUrl = `${baseUrl}${fUrl}`;
-          validSources.push({ ...s, file: fUrl });
+          validSources.push({ ...s, file: resolveStreamFileUrl(fUrl) });
         }
       }
 
@@ -1215,7 +2287,7 @@ export const netMirrorGetStream = async ({
           } catch {}
         }
 
-        const newCookie = await unlockNetMirrorMobileSession(providerContext, baseUrl);
+        const newCookie = await unlockSharedSession(providerContext, effectiveBaseUrl);
 
         if (newCookie && !newCookie.includes("::99")) {
           if (providerContext.kvStore) {
@@ -1226,27 +2298,52 @@ export const netMirrorGetStream = async ({
             });
           }
           cookies = `t_hash_t=${newCookie}; hd=on; ott=${ottHeader === "hs" ? "dp" : ottHeader}`;
+          streamHeaders = await buildStreamPlaybackHeaders(
+            providerContext,
+            effectiveBaseUrl,
+            cookies
+          );
 
           // Re-fetch playlist with the newly verified session
-          const retryUrls = [
-            ...(prefixPath ? [`${baseUrl}/mobile/${prefixPath}playlist.php?id=${id}&t=${encodeURIComponent(title || "Title")}&tm=${Math.round(Date.now() / 1000)}`] : []),
-            `${baseUrl}/mobile/playlist.php?id=${id}&t=${encodeURIComponent(title || "Title")}&tm=${Math.round(Date.now() / 1000)}`,
+          const retryTm = Math.round(Date.now() / 1000);
+          const retryPaths = [
+            ...(prefixPath
+              ? [
+                  `/mobile/${prefixPath}playlist.php?id=${id}&t=${encodeURIComponent(
+                    title || "Title"
+                  )}&tm=${retryTm}`,
+                ]
+              : []),
+            `/mobile/playlist.php?id=${id}&t=${encodeURIComponent(
+              title || "Title"
+            )}&tm=${retryTm}`,
           ];
-          for (const rUrl of retryUrls) {
+          for (const rPath of retryPaths) {
             try {
-              const newMPlRes = await axios.get(rUrl, {
+              const retryReq = await netMirrorRequest(providerContext, {
+                method: "get",
+                baseUrl: effectiveBaseUrl,
+                path: rPath,
+                cookieStr: cookies,
                 signal,
-                headers: getNetMirrorMobileHeaders(baseUrl, cookies),
                 timeout: 5000,
+                allowCloudflarePrompt: false,
               });
-              const newPlData = Array.isArray(newMPlRes.data) ? newMPlRes.data[0] : newMPlRes.data;
+              if (
+                retryReq.response.status < 200 ||
+                retryReq.response.status >= 300 ||
+                isCloudflareChallenge(retryReq.response)
+              ) {
+                continue;
+              }
+              const parsedRetry = parseJsonBody(retryReq.response.data);
+              const newPlData = Array.isArray(parsedRetry) ? parsedRetry[0] : parsedRetry;
               if (newPlData && Array.isArray(newPlData.sources) && newPlData.sources.length > 0) {
                 validSources = [];
                 for (const s of newPlData.sources) {
-                  let fUrl = s.file || "";
+                  const fUrl = s.file || "";
                   if (!fUrl) continue;
-                  if (!fUrl.startsWith("http")) fUrl = `${baseUrl}${fUrl}`;
-                  validSources.push({ ...s, file: fUrl });
+                  validSources.push({ ...s, file: resolveStreamFileUrl(fUrl) });
                 }
                 break;
               }
@@ -1270,7 +2367,7 @@ export const netMirrorGetStream = async ({
           type: "m3u8",
           quality,
           subtitles: subtitles.length > 0 ? subtitles : undefined,
-          headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+          headers: streamHeaders,
         });
       });
     }
@@ -1306,7 +2403,7 @@ export const netMirrorGetStream = async ({
         try {
           const m3u8Res = await axios.get(data.video_link, {
             signal,
-            headers: { Referer: data.referer || `${baseUrl}/` },
+            headers: { Referer: data.referer || `${effectiveBaseUrl}/` },
             timeout: 4000,
           });
           const m3u8Text = typeof m3u8Res.data === "string" ? m3u8Res.data : "";
@@ -1328,8 +2425,8 @@ export const netMirrorGetStream = async ({
                 type: "m3u8",
                 quality: q,
                 headers: {
-                  Referer: `${baseUrl}/`,
-                  Origin: baseUrl,
+                  Referer: `${effectiveBaseUrl}/`,
+                  Origin: effectiveBaseUrl,
                 },
               });
             }
@@ -1350,10 +2447,14 @@ export const netMirrorGetStream = async ({
   if (cleanStreamLinks.length === 0) {
     cleanStreamLinks.push({
       server: `${serverName} HLS`,
-      link: `${baseUrl}/mobile/hls/${id}.m3u8`,
+      link: `${effectiveBaseUrl}/mobile/hls/${id}.m3u8`,
       type: "m3u8",
       quality: "1080",
-      headers: getNetMirrorMobileHeaders(baseUrl, cookies),
+      headers: await buildStreamPlaybackHeaders(
+        providerContext,
+        effectiveBaseUrl,
+        cookies
+      ),
     });
   }
 

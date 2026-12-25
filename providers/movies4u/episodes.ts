@@ -6,6 +6,7 @@ import {
   readCinemetaContext,
 } from "../getCinemetaMeta";
 import { enrichEpisodesWithSkipTimings } from "../theintrodb";
+import { annotateEpisodeLinks } from "../tracking";
 
 // यहाँ `getEpisodes` फ़ंक्शन मान रहा है कि यह उस पेज को स्क्रैप कर रहा है
 // जो 'Download Links' बटन से प्राप्त हुआ है (जैसे m4ulinks.com/number/42882)
@@ -74,9 +75,17 @@ export const getEpisodes = async function ({
     const $ = cheerio.load(res.data);
     $("script,style,.code-block,.unili-content,nav,footer").remove();
     const container = $("#container-content-single").first().length ? $("#container-content-single").first() : $("body");
-    const episodes: EpisodeLink[] = [];
+    const getLinkPriority = (href: string): number => {
+      const lower = href.toLowerCase();
+      if (lower.includes("hubcloud") || lower.includes("vcloud")) return 1;
+      if (lower.includes("gdflix") || lower.includes("hubdrive")) return 2;
+      if (lower.includes("fastdl")) return 3;
+      if (lower.includes("filebee") || lower.includes("mdrive")) return 4;
+      return 5;
+    };
+
+    const episodeMap = new Map<string, { link: string; priority: number }>();
     let activeTitle = "";
-    const seen = new Set<string>();
     // Walk in document order: the host nests later episodes inside wrappers,
     // and its first episode is outside .entry-content entirely.
     container.find("h2,h3,h4,h5,p,a[href]").each((_, element) => {
@@ -89,14 +98,24 @@ export const getEpisodes = async function ({
         else if (el.is("h2,h3,h4,h5")) activeTitle = "";
         return;
       }
-      if (!activeTitle || seen.has(activeTitle)) return;
+      if (!activeTitle) return;
       const href = el.attr("href") || "";
       if (!/hubcloud|hubdrive|mdrive|fastdl|filebee|gdflix|vcloud/i.test(href)) return;
       const target = new URL(href, requestUrl).href;
       if (!/^https?:/i.test(target)) return;
-      seen.add(activeTitle);
-      episodes.push({title: activeTitle, link: target});
+      const priority = getLinkPriority(target);
+      const existing = episodeMap.get(activeTitle);
+      if (!existing || priority < existing.priority) {
+        episodeMap.set(activeTitle, { link: target, priority });
+      }
     });
+    const episodes: EpisodeLink[] = annotateEpisodeLinks(
+      Array.from(episodeMap.entries()).map(([title, entry]) => ({
+        title,
+        link: entry.link,
+      })),
+      context.season,
+    );
 
     const quickDownload = await providerContext.kvStore?.get<boolean>("movies4u_quickDownload");
     if (!context.imdbId || !context.season) {

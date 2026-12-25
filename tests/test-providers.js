@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { z } = require("zod");
 const { providerContext } = require("./provider-test-context");
+const { extractManifestProviders } = require("../provider-build-metadata");
 const rootDir = path.join(__dirname, "..");
 
 // Zod schemas for response validation
@@ -135,7 +136,9 @@ class ProviderTester {
       if (!fs.existsSync(manifestPath)) {
         return [];
       }
-      return JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+      return extractManifestProviders(
+        JSON.parse(fs.readFileSync(manifestPath, "utf-8")),
+      );
     } catch (error) {
       return [];
     }
@@ -164,9 +167,11 @@ class ProviderTester {
         if (disabledProviders.includes(name)) {
           return false;
         }
-        return ["catalog.js", "posts.js", "meta.js", "stream.js"].every(
-          (file) => fs.existsSync(path.join(distPath, name, file)),
-        );
+        const caps = manifest.find((p) => p.value === name)?.capabilities;
+        const files = caps?.includes("catalog") && !caps.includes("stream")
+          ? ["catalog.js"]
+          : ["catalog.js", "posts.js", "meta.js", "stream.js"];
+        return files.every((file) => fs.existsSync(path.join(distPath, name, file)));
       });
   }
 
@@ -241,7 +246,11 @@ class ProviderTester {
       console.log("\n📝 [2/4] posts.ts: getPosts");
       console.log("-".repeat(60));
 
-      const postsModule = this.loadModule(resolvedName, "posts");
+      const caps = this.loadManifest().find((p) => p.value === resolvedName)?.capabilities;
+      const catalogOnly = caps?.includes("catalog") && !caps.includes("stream");
+      const postsModule = catalogOnly && !fs.existsSync(path.join(rootDir, "dist", resolvedName, "posts.js"))
+        ? catalogModule
+        : this.loadModule(resolvedName, "posts");
       if (!postsModule || !postsModule.getPosts) {
         throw new Error("getPosts function not found in posts.ts");
       }
@@ -280,6 +289,11 @@ class ProviderTester {
 
       result.posts.success = true;
       result.posts.data = { count: posts.length };
+      if (catalogOnly) {
+        for (const stage of ["meta", "episodes", "stream"]) result[stage].skipped = true;
+        result.summary = { passed: 2, failed: 0, skipped: 3 };
+        return result;
+      }
 
       // -------------------------------------------------------------
       // Step 3: meta.ts (getMeta)
