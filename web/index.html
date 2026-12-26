@@ -29,6 +29,7 @@
 <label><input type="checkbox" id="post"> Worker mein POST support laga diya hai</label><br>
 <button id="go">Connect</button>
 <button id="loc" title="Termux mini-proxy">Local</button>
+<button id="cfw" title="Cloudflare worker">CF Worker</button>
 <select id="prov" disabled></select>
 <select id="cat" disabled></select>
 <div><input type="text" id="q" placeholder="Search is provider mein..." style="width:70%"> <button id="sbtn">Search (saare providers)</button></div>
@@ -70,6 +71,7 @@ $("go").onclick = async () => {
   });
 };
 $("loc").onclick = () => { $("worker").value = "http://127.0.0.1:8787"; $("post").checked = true; status("Local proxy set. Termux mein mini-proxy chalu karke Connect dabao"); };
+$("cfw").onclick = () => { $("worker").value = "https://twilight-smoke-5ba9.adityaarya93506.workers.dev"; $("post").checked = true; status("CF worker set. Connect dabao"); };
 function renderPosts(posts) {
   if (!posts) return;
   if (!posts.length) return status("Kuch nahi mila", true);
