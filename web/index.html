@@ -35,7 +35,7 @@
 <div><label><input type="checkbox" id="onlygood" checked> Sirf &#9989; providers (tick hatao to saare)</label></div>
 <div id="allres"></div>
 <details><summary>NetMirror token (optional)</summary>
-<input type="text" id="nmt" placeholder="t_hash_t ki value (apne verify kiye browser se)"> <button id="nmsave">Save</button> <button id="nmclr">Clear</button>
+<input type="text" id="nmt" placeholder="t_hash_t ki value (apne verify kiye browser se)"> <button id="nmsave">Save</button> <button id="nmclr">Clear</button><br>Mirror domain: <button id="nm11">net11.cc</button> <button id="nm89">net89.cc (default)</button> <input type="text" id="nmdom" placeholder="ya custom domain, e.g. https://net22.cc" style="width:40%"> <button id="nmdomsave">Set</button> <button id="nmdomclr">Reset</button>
 <div style="font-size:12px;color:#888">Netmirror site par apne browser mein verify karo, phir cookie <b>t_hash_t</b> ki value yahan paste karo. Token ke bina wo "Too many requests" wala clip deta hai aur har click par ~45s lagte hain.</div><br><a id="bmlink" href="" style="display:inline-block;margin-top:6px;padding:6px 10px;border:1px solid #666;border-radius:6px;color:#8ab4f8;text-decoration:none">📌 NetMirror Token Copy (yahan se bookmarks bar mein khincho)</a><div style="font-size:12px;color:#888">Netmirror/Netflix Mirror site khol kar bookmarks bar se ye button dabao jab tak koi movie/show ki detail page khula ho.</div></details>
 <div id="status"></div>
 <video id="v" controls playsinline></video>
@@ -110,6 +110,12 @@ document.getElementById("bmlink").href = "javascript:(function(){var m=document.
 (function () { try { if (localStorage.getItem("vega:t_hash_t")) $("nmt").placeholder = "token saved (naya paste karo to badal jayega)"; } catch (e) {} })();
 $("nmsave").onclick = () => { const v = $("nmt").value.trim(); if (!v) return status("Token khaali hai", true); try { localStorage.setItem("vega:t_hash_t", JSON.stringify(v)); localStorage.removeItem("vega:t_hash_t_data"); $("nmt").value = ""; status("NetMirror token save ho gaya. Page reload karke Connect karo."); } catch (e) { status("Save nahi hua: " + e.message, true); } };
 $("nmclr").onclick = () => { try { localStorage.removeItem("vega:t_hash_t"); localStorage.removeItem("vega:t_hash_t_data"); status("NetMirror token hata diya"); } catch (e) {} };
+function setMirrorDomain(u) { try { if (u) { localStorage.setItem("vega:baseUrlOverride", JSON.stringify(u)); status("Mirror domain set: " + u + ". NetflixMirror/PrimeMirror/DisneyMirror sab isi domain se baat karenge. Reload karke Connect karo."); } else { localStorage.removeItem("vega:baseUrlOverride"); status("Mirror domain reset (auto-detect / net89.cc)"); } } catch (e) { status("Save nahi hua: " + e.message, true); } }
+$("nm11").onclick = () => setMirrorDomain("https://net11.cc");
+$("nm89").onclick = () => setMirrorDomain("https://net89.cc");
+$("nmdomsave").onclick = () => { const v = $("nmdom").value.trim(); if (!v) return status("Domain khaali hai", true); setMirrorDomain(v); };
+$("nmdomclr").onclick = () => setMirrorDomain("");
+
 $("prov").onchange = loadCats;
 $("cat").onchange = loadPosts;
 
