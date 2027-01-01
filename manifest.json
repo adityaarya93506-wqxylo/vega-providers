@@ -222,7 +222,7 @@
   {
     "display_name": "NetflixMirror",
     "value": "netflixMirror",
-    "version": "2.19",
+    "version": "2.20",
     "icon": "https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/assets/netflixMirror.webp",
     "type": "global",
     "disabled": false,
@@ -231,7 +231,7 @@
   {
     "display_name": "PrimeMirror",
     "value": "primeMirror",
-    "version": "2.18",
+    "version": "2.19",
     "icon": "https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/assets/primeMirror.webp",
     "type": "global",
     "disabled": false,
@@ -240,7 +240,7 @@
   {
     "display_name": "DisneyMirror",
     "value": "disneyMirror",
-    "version": "2.10",
+    "version": "2.11",
     "icon": "https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/assets/disneyMirror.webp",
     "type": "global",
     "disabled": false,
@@ -586,7 +586,7 @@
   {
     "display_name": "AniDream",
     "value": "aniDream",
-    "version": "1.9",
+    "version": "1.10",
     "icon": "https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/assets/aniDream.png",
     "type": "anime",
     "disabled": false,
@@ -624,6 +624,15 @@
     "version": "1.1",
     "icon": "https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/assets/piratexplay.png",
     "type": "anime",
+    "disabled": false,
+    "moduleVersionHeader": true
+  },
+  {
+    "display_name": "HDPlay4u",
+    "value": "hdplay4u",
+    "version": "1.3",
+    "icon": "https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/assets/hdplay4u.png",
+    "type": "global",
     "disabled": false,
     "moduleVersionHeader": true
   }
